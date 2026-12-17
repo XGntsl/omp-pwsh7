@@ -3,9 +3,12 @@ import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import type { ExtensionAPI } from "@oh-my-pi/pi-coding-agent";
-import { isFramedBlockComponent } from "@oh-my-pi/pi-tui/render";
-import { buildSessionKey, definePwshTool, runPwsh } from "./pwsh-tool";
-import { PwshSessionPool } from "./session";
+import { definePwshTool, runPwsh } from "./pwsh-tool";
+import {
+  MAX_NAMED_INSTANCES,
+  PwshSessionPool,
+  namedInstanceKey,
+} from "./session";
 import { getHighlighterInstance, highlightPowerShell } from "./syntax";
 
 // Every test here drives a real `pwsh` process; a restart case is a spawn, a
@@ -64,22 +67,34 @@ function makePi() {
   };
 }
 
+/** The unicode symbol preset's keys the card reads (`theme/symbols.ts`). */
+const SYMBOLS: Record<string, string> = {
+  "status.success": "✔",
+  "status.error": "✘",
+  "status.warning": "⚠",
+  "status.running": "⟳",
+  "status.aborted": "⏹",
+  "status.pending": "⏳",
+  "sep.dot": " · ",
+  "lang.shell": "💻",
+};
+
 const theme = {
   fg: (_color: string, text: string) => `\x1b[38;5;244m${text}\x1b[0m`,
-  boxRound: {
-    topLeft: "╭",
-    topRight: "╮",
-    bottomLeft: "╰",
-    bottomRight: "╯",
-    horizontal: "─",
-    vertical: "│",
+  symbols: {
+    symbol: (key: string) => SYMBOLS[key] ?? "",
+    langIcon: (lang: string | undefined) => (lang === "powershell" ? "💻" : ""),
   },
-  boxSharp: { teeLeft: "┤", teeRight: "├", horizontal: "─" },
 };
+
+/** Rows as the terminal reads them: every ANSI sequence stripped. */
+function plainRows(rows: readonly string[]): string[] {
+  return rows.map((row) => Bun.stripANSI(row));
+}
 
 function renderCommand(command: string, width: number): string[] {
   const tool = definePwshTool({ zod: zStub } as never);
-  // Frame assertions describe the completed-args state; the pending row is covered separately.
+  // Card assertions describe the completed-args state; the pending row is covered separately.
   return tool
     .renderCall({ command }, { argsComplete: true }, theme)
     .render(width);
@@ -88,15 +103,15 @@ function renderCommand(command: string, width: number): string[] {
 test("renders the complete long command instead of replacing its tail with an ellipsis", () => {
   const command = `Write-Output ${"x".repeat(150)}`;
   const rows = renderCommand(command, 80);
-  const commandRows = rows.slice(1, -1).map((row) =>
-    row
-      .replace(/\x1b\[[0-9;]*m/g, "")
-      .slice(2, -2)
-      .trimEnd(),
-  );
+  // Row 0 is the title, row 1 its rule; every row after them is a command row
+  // behind the 2-cell prompt gutter (`❯ ` on the first, blanks under it).
+  const commandRows = plainRows(rows.slice(2)).map((row) => row.slice(2));
 
   expect(rows.join("\n")).not.toContain("…");
-  expect(commandRows.join("")).toBe(command);
+  // Wrapping breaks at a space, so the space at a row boundary is spent on the
+  // break; every other character must still be there, in order.
+  const squash = (text: string) => text.replaceAll(" ", "");
+  expect(squash(commandRows.join(""))).toBe(squash(command));
 });
 
 test("renders multi-line here-string commands completely when expanded", () => {
@@ -133,6 +148,7 @@ test("keeps the complete reported command tail visible after wrapping", () => {
     .renderResult(
       {
         details: {
+          state: "completed",
           cwd: ".",
           sessionKey: ".",
           format: "text",
@@ -187,7 +203,7 @@ test("uses normal optional property names in the public tool schema", () => {
     "format",
     "width",
     "timeout",
-    "session",
+    "instance",
     "restart",
   ]);
 });
@@ -552,22 +568,22 @@ test("preserves session state after a streamed command", async () => {
   }
 });
 
-test("restart swaps the process and drops the session's state", async () => {
+test("restart swaps the process and drops the instance's state", async () => {
   const pool = new PwshSessionPool({
     runnerPath: `${import.meta.dir}/runner.ps1`,
   });
   try {
     const cwd = process.cwd();
-    const session = `restart-state-${Date.now()}`;
-    const key = buildSessionKey(cwd, session);
-    await runPwsh({ command: "$restartMarker = 'kept'", session, cwd }, pool);
+    const instance = `restart-state-${Date.now()}`;
+    const key = namedInstanceKey(instance);
+    await runPwsh({ command: "$restartMarker = 'kept'", instance, cwd }, pool);
     const oldPid = pool.pidFor(key)[0];
     expect(oldPid).toBeGreaterThan(0);
 
     const result = await runPwsh(
       {
         command: "if ($restartMarker) { 'kept' } else { 'gone' }",
-        session,
+        instance,
         cwd,
         restart: true,
       },
@@ -576,7 +592,9 @@ test("restart swaps the process and drops the session's state", async () => {
 
     expect(result.isError).toBe(false);
     expect(result.text).toContain("gone");
-    expect(result.text).toContain(`Session restarted (pid ${oldPid} →`);
+    expect(result.text).toContain(
+      `Instance '${instance}' restarted (pid ${oldPid} →`,
+    );
     const newPid = pool.pidFor(key)[0];
     expect(newPid).toBeGreaterThan(0);
     expect(newPid).not.toBe(oldPid);
@@ -591,13 +609,13 @@ test("a restart with no command only swaps the process", async () => {
   });
   try {
     const cwd = process.cwd();
-    const session = `restart-bare-${Date.now()}`;
-    const key = buildSessionKey(cwd, session);
-    await runPwsh({ command: "Write-Output 'primed'", session, cwd }, pool);
+    const instance = `restart-bare-${Date.now()}`;
+    const key = namedInstanceKey(instance);
+    await runPwsh({ command: "Write-Output 'primed'", instance, cwd }, pool);
     const oldPid = pool.pidFor(key)[0];
     expect(oldPid).toBeGreaterThan(0);
 
-    const result = await runPwsh({ session, cwd, restart: true }, pool);
+    const result = await runPwsh({ instance, cwd, restart: true }, pool);
 
     expect(result.isError).toBeUndefined();
     const newPid = pool.pidFor(key)[0];
@@ -617,7 +635,7 @@ test("restart releases a file the old process still holds open", async () => {
   const locked = path.join(dir, "locked.bin");
   try {
     const cwd = process.cwd();
-    const session = `restart-lock-${Date.now()}`;
+    const instance = `restart-lock-${Date.now()}`;
     // A handle opened with FileShare.None keeps the file undeletable for as long
     // as the session lives - the shape of the Add-Type lock that motivated
     // `restart`, minus the assembly compile.
@@ -628,7 +646,7 @@ test("restart releases a file the old process still holds open", async () => {
           `Remove-Item -LiteralPath '${locked}' -Force -ErrorAction SilentlyContinue`,
           `Test-Path -LiteralPath '${locked}'`,
         ].join("; "),
-        session,
+        instance,
         cwd,
       },
       pool,
@@ -638,7 +656,7 @@ test("restart releases a file the old process still holds open", async () => {
     const released = await runPwsh(
       {
         command: `Remove-Item -LiteralPath '${locked}' -Force -ErrorAction SilentlyContinue; Test-Path -LiteralPath '${locked}'`,
-        session,
+        instance,
         cwd,
         restart: true,
       },
@@ -658,9 +676,8 @@ test("a restart adopts a session created while the old one was dying", async () 
   });
   try {
     const cwd = process.cwd();
-    const session = `restart-race-${Date.now()}`;
-    const key = buildSessionKey(cwd, session);
-    await runPwsh({ command: "$raced = 1", session, cwd }, pool);
+    const key = `restart-race-${Date.now()}`;
+    pool.getOrCreate(key, cwd);
 
     // `restart` drops the key and then awaits the kill; a caller arriving in
     // that window installs a session of its own. Overwriting it would orphan
@@ -684,9 +701,8 @@ test("a restart fails the command it killed instead of timing it out", async () 
   });
   try {
     const cwd = process.cwd();
-    const session = `restart-inflight-${Date.now()}`;
-    const key = buildSessionKey(cwd, session);
-    const live = pool.getOrCreate(key, cwd);
+    const instance = `restart-inflight-${Date.now()}`;
+    const live = pool.named(instance, cwd).session;
     await live.run({ code: "Write-Output 'primed'" }, {});
 
     // run() registers the request synchronously, so busy is already true here:
@@ -697,7 +713,7 @@ test("a restart fails the command it killed instead of timing it out", async () 
     );
     expect(live.busy).toBe(true);
 
-    await runPwsh({ session, cwd, restart: true }, pool);
+    await runPwsh({ instance, cwd, restart: true }, pool);
 
     const killed = await inflight;
     expect(killed.dead).toBe(true);
@@ -716,7 +732,7 @@ test("a restart reports a fresh process that failed to start", async () => {
   try {
     const result = await runPwsh(
       {
-        session: `restart-nostart-${Date.now()}`,
+        instance: `restart-nostart-${Date.now()}`,
         cwd: process.cwd(),
         restart: true,
       },
@@ -725,7 +741,127 @@ test("a restart reports a fresh process that failed to start", async () => {
 
     expect(result.isError).toBe(true);
     expect(result.text).toContain("did not start");
-    expect(result.details.dead).toBe(true);
+    expect(result.details.state).toBe("dead");
+  } finally {
+    pool.disposeAll();
+  }
+});
+
+test("a named instance keeps state across calls; a one-shot call does not", async () => {
+  const pool = new PwshSessionPool({
+    runnerPath: `${import.meta.dir}/runner.ps1`,
+  });
+  try {
+    const cwd = process.cwd();
+    const instance = `state-${Date.now()}`;
+    await runPwsh(
+      { command: "$stateValue = 'kept'", instance, cwd },
+      pool,
+    );
+    const firstPid = pool.instance(instance)?.pid;
+    expect(firstPid).toBeGreaterThan(0);
+
+    const kept = await runPwsh(
+      { command: "if ($stateValue) { 'kept' } else { 'gone' }", instance, cwd },
+      pool,
+    );
+    expect(kept.text).toContain("kept");
+    expect(kept.text).toContain(`Instance: ${instance} (pid ${firstPid})`);
+    expect(pool.instance(instance)?.pid).toBe(firstPid);
+
+    const oneShot = await runPwsh(
+      { command: "$stateValue = 'temp'", cwd },
+      pool,
+    );
+    const gone = await runPwsh(
+      { command: "if ($stateValue) { 'kept' } else { 'gone' }", cwd },
+      pool,
+    );
+    expect(gone.text).toContain("gone");
+    expect(oneShot.text).toContain("Session: one-shot");
+    expect(gone.details.sessionKey).not.toBe(oneShot.details.sessionKey);
+    expect(pool.pidFor(oneShot.details.sessionKey)).toEqual([]);
+  } finally {
+    pool.disposeAll();
+  }
+});
+
+test("the same instance name from another cwd is rejected until restarted there", async () => {
+  const pool = new PwshSessionPool({
+    runnerPath: `${import.meta.dir}/runner.ps1`,
+  });
+  // An existing directory other than the project root; no cleanup to race.
+  const other = os.tmpdir();
+  try {
+    const cwd = process.cwd();
+    const instance = `cwd-${Date.now()}`;
+    await runPwsh({ command: "1", instance, cwd }, pool);
+
+    const rejected = await runPwsh(
+      { command: "1", instance, cwd: other },
+      pool,
+    );
+    expect(rejected.isError).toBe(true);
+    expect(rejected.text).toContain("was created in");
+
+    // Restarting it in the new directory is the documented way to move it.
+    const moved = await runPwsh(
+      { command: "1", instance, cwd: other, restart: true },
+      pool,
+    );
+    expect(moved.isError).toBe(false);
+    expect(pool.instance(instance)?.cwd).toBe(other);
+
+    // Move it back off the temp directory and await the old process's kill, so
+    // no process keeps the directory as its cwd after the test.
+    await pool.restartInstance(instance, cwd);
+  } finally {
+    pool.disposeAll();
+  }
+});
+
+test("named instances are capped", () => {
+  const pool = new PwshSessionPool({
+    runnerPath: `${import.meta.dir}/runner.ps1`,
+  });
+  try {
+    for (let i = 0; i < MAX_NAMED_INSTANCES; i += 1) {
+      pool.named(`cap-${i}`, process.cwd());
+    }
+    expect(() => pool.named("cap-over", process.cwd())).toThrow(
+      "Named instance limit reached",
+    );
+  } finally {
+    pool.disposeAll();
+  }
+});
+
+test("kill forgets the name; restart replaces the process", async () => {
+  const pool = new PwshSessionPool({
+    runnerPath: `${import.meta.dir}/runner.ps1`,
+  });
+  try {
+    const cwd = process.cwd();
+    const instance = `lifecycle-${Date.now()}`;
+    await runPwsh({ command: "$life = 1", instance, cwd }, pool);
+    const oldPid = pool.instance(instance)?.pid;
+    expect(oldPid).toBeGreaterThan(0);
+
+    const killed = pool.killInstance(instance);
+    expect(killed?.pid).toBe(oldPid);
+    expect(pool.instance(instance)).toBeUndefined();
+
+    const reborn = await runPwsh(
+      { command: "if ($life) { 'kept' } else { 'gone' }", instance, cwd },
+      pool,
+    );
+    expect(reborn.text).toContain("gone");
+    expect(pool.instance(instance)?.pid).not.toBe(oldPid);
+
+    const beforeRestart = pool.instance(instance)?.pid;
+    const restarted = await pool.restartInstance(instance, cwd);
+    expect(restarted.previousPid).toBe(beforeRestart);
+    expect(restarted.session.pid).not.toBe(beforeRestart);
   } finally {
     pool.disposeAll();
   }
@@ -888,7 +1024,7 @@ test("a timeout cancels the whole tree, detached child included", async () => {
   }
 });
 
-test("a finished stateless call leaves its Start-Process child running", async () => {
+test("a finished one-shot call leaves its Start-Process child running", async () => {
   const pool = new PwshSessionPool({
     runnerPath: `${import.meta.dir}/runner.ps1`,
   });
@@ -925,6 +1061,7 @@ test("wraps long output without replacing its tail with an ellipsis", () => {
     .renderResult(
       {
         details: {
+          state: "completed",
           cwd: ".",
           sessionKey: ".",
           format: "json",
@@ -940,12 +1077,8 @@ test("wraps long output without replacing its tail with an ellipsis", () => {
     )
     .render(80);
   const dividerIndex = rows.findIndex((row) => row.includes("completed"));
-  const outputRows = rows.slice(dividerIndex + 1, -1).map((row) =>
-    row
-      .replace(/\x1b\[[0-9;]*m/g, "")
-      .slice(2, -2)
-      .trimEnd(),
-  );
+  // Everything under the status row is the output, unwrapped back to one line.
+  const outputRows = plainRows(rows.slice(dividerIndex + 1));
 
   expect(rows.join("\n")).not.toContain("…");
   expect(outputRows.join("")).toBe(output);
@@ -1086,6 +1219,7 @@ test("prioritizes partial results over completed status", () => {
     .renderResult(
       {
         details: {
+          state: "running",
           cwd: ".",
           sessionKey: ".",
           format: "text",
@@ -1111,7 +1245,7 @@ test("renders the default timeout while partial details are incomplete", () => {
     .renderResult(
       {
         details: {
-          streaming: true,
+          state: "running",
           wallTimeMs: 1,
         } as never,
       },
@@ -1123,8 +1257,26 @@ test("renders the default timeout while partial details are incomplete", () => {
     .join("\n");
 
   expect(rendered).toContain("running");
-  expect(rendered).toContain("Timeout: 120s");
+  expect(rendered).toContain("Timeout: 300s");
   expect(rendered).not.toContain("undefined");
+  // A progress frame can arrive before the runner reports a wall time.
+  expect(rendered).not.toContain("NaN");
+});
+
+test("a progress frame without a wall time reads 0.00s", () => {
+  const tool = definePwshTool({ zod: zStub } as never);
+  const rendered = tool
+    .renderResult(
+      { details: { state: "running" } as never },
+      { expanded: false, isPartial: true },
+      theme,
+      { command: "Start-Sleep 1" },
+    )
+    .render(80)
+    .join("\n");
+
+  expect(rendered).toContain("Wall: 0.00s");
+  expect(rendered).not.toContain("NaN");
 });
 
 test("renderCall stays an inline pending row while the arguments are still streaming", () => {
@@ -1136,30 +1288,33 @@ test("renderCall stays an inline pending row while the arguments are still strea
   );
   const rows = component.render(120);
 
-  // One grep/glob-style row: the host adds no padding or state tint of its own.
+  // One grep/glob-style row; the box around it (padding, tint) is the host's.
   expect(rows).toHaveLength(1);
-  expect(rows[0]?.startsWith(" ")).toBe(true);
-  expect(isFramedBlockComponent(component)).toBe(true);
+  expect(plainRows(rows)[0]?.startsWith("⏳")).toBe(true);
   expect(rows[0]).toContain("List large files");
   expect(rows.join("\n")).not.toContain("╭");
   expect(rows.join("\n")).not.toContain("Get-Chil");
 });
 
-test("renderCall draws the frame with the model intent once args are complete", () => {
+test("renderCall draws the command rows with the model intent once args are complete", () => {
   const tool = definePwshTool({ zod: zStub } as never);
-  const rendered = tool
+  const rows = tool
     .renderCall(
       { i: "List large files", command: "Get-Date" },
       { argsComplete: true },
       theme,
     )
-    .render(120)
-    .join("\n");
+    .render(120);
+  const rendered = rows.join("\n");
 
-  expect(rendered).toContain("╭");
   expect(rendered).toContain("List large files");
+  expect(rendered).toContain("Get-Date");
+  // The host band is the only closed container: the card frames itself with a
+  // rule under the title, never with corners or vertical bars.
+  expect(plainRows(rows)[1]).toMatch(/^─+$/);
+  expect(rendered).not.toMatch(/[╭╮╰╯│├┤]/);
   expect(rendered).not.toContain("PowerShell 7");
-  // Liveness lives on the status divider (`● running`), not in the title.
+  // Liveness lives on the status row, not in the title.
   expect(rendered).not.toContain("executing…");
 });
 
@@ -1171,6 +1326,26 @@ test("renderCall falls back to the tool label when the model declared no intent"
     .join("\n");
 
   expect(rendered).toContain("PowerShell 7");
+});
+
+test("the command rows carry the theme's PowerShell syntax colors", async () => {
+  await getHighlighterInstance();
+  const tool = definePwshTool({ zod: zStub } as never);
+  // A theme that spells its color keys out, so the row shows what it painted.
+  const marked = { fg: (color: string, text: string) => `[${color}]${text}` };
+  const command = "$items = 1..10 | Where-Object { $_ -gt 5 } # filter";
+  const rows = tool
+    .renderCall({ command }, { argsComplete: true }, marked)
+    .render(120);
+  // The brackets this theme writes are visible text, so the wrapper splits the
+  // command across rows; the colors are what the assertion is after.
+  const commandRows = rows.slice(1).join("");
+
+  // Shiki's scopes reach the row through `theme.fg`, the card's own gutter apart.
+  expect(commandRows).toContain("[syntaxVariable]$items");
+  expect(commandRows).toContain("[syntaxFunction]Where-Object");
+  expect(commandRows).toContain("[syntaxComment]# filter");
+  expect(commandRows).toContain("[dim]");
 });
 
 test("a multi-line intent cannot split a card row", () => {
@@ -1187,6 +1362,7 @@ test("a multi-line intent cannot split a card row", () => {
     .renderResult(
       {
         details: {
+          state: "completed",
           cwd: "D:\\SessionCwd",
           sessionKey: "D:\\SessionCwd\n",
           format: "text" as const,
@@ -1250,9 +1426,33 @@ test("renderResult before details arrive shows cwd only when the call asked for 
   expect(withCwd).toContain(customCwd);
 });
 
+test("renderResult keeps the command when the host coerces an empty-details update", () => {
+  // The agent loop's `coerceToolResult` turns an `onUpdate` that carried no
+  // details into `{}` (not undefined), which the first frame of every call
+  // looks like. That object must draw the pending command rows, not a status
+  // row: `OUTCOME_LOOK[undefined]` used to throw and the host replaced the
+  // whole result part with an "extension render failed" row.
+  const tool = definePwshTool({ zod: zStub } as never);
+  const rows = tool
+    .renderResult(
+      // The host hands this back as `{}` after coercing a details-less update.
+      { details: {} as never },
+      { expanded: false, isPartial: true },
+      theme,
+      { i: "Running Get-Date", command: "Get-Date" },
+    )
+    .render(120);
+
+  const rendered = plainRows(rows).join("\n");
+  expect(rendered).toContain("Get-Date");
+  expect(rendered).toContain("Running Get-Date");
+  expect(rendered).not.toContain("undefined");
+});
+
 test("renderResult titles the merged card with the intent and no cwd the call did not ask for", () => {
   const tool = definePwshTool({ zod: zStub } as never);
   const details = {
+    state: "completed" as const,
     cwd: "D:\\SessionCwd",
     sessionKey: "D:\\SessionCwd\n",
     format: "text" as const,
@@ -1278,6 +1478,7 @@ test("renderResult titles the merged card with the intent and no cwd the call di
 
 /** Details of one finished foreground call, for merged-card title assertions. */
 const mergedDetails = {
+  state: "completed" as const,
   cwd: "D:\\SessionCwd",
   sessionKey: "D:\\SessionCwd\n",
   format: "text" as const,
@@ -1375,15 +1576,71 @@ test("falls back to the tool label when no intent was ever declared or recorded"
   expect(merged).toContain("PowerShell 7");
 });
 
-test("the completed command frame is marked as a framed block", () => {
+test("a completed call frames itself with rules, never a second box", () => {
   const tool = definePwshTool({ zod: zStub } as never);
-  const component = tool.renderCall(
-    { i: "List large files", command: "Get-Date" },
-    { argsComplete: true },
-    theme,
-  );
+  const rows = tool
+    .renderCall(
+      { i: "List large files", command: "Get-Date" },
+      { argsComplete: true },
+      theme,
+    )
+    .render(100);
+  const rendered = rows.join("\n");
 
-  expect(isFramedBlockComponent(component)).toBe(true);
+  // The host boxes every rows renderer (blank tinted row, one cell of padding,
+  // state tint); a closed frame of our own would nest one box inside another,
+  // so the card only draws horizontal rules.
+  expect(rendered).not.toMatch(/[╭╮╰╯│├┤]/);
+  expect(plainRows(rows)[1]).toMatch(/^─+$/);
+  expect(plainRows(rows)[0]).toContain("List large files");
+});
+
+test("a steered call shows the backgrounded-early notice in its card", () => {
+  const tool = definePwshTool({ zod: zStub } as never);
+  const rows = tool
+    .renderResult(
+      {
+        details: {
+          ...mergedDetails,
+          state: "steered",
+          jobId: "pwsh-1",
+        },
+      },
+      { expanded: false, isPartial: false },
+      theme,
+      { command: "Start-Sleep 60" },
+    )
+    .render(100)
+    .join("\n");
+
+  expect(rows).toContain(
+    "Backgrounded early to handle an incoming message; the command keeps running.",
+  );
+  expect(rows).toContain("running");
+  expect(rows).toContain("pwsh-1");
+});
+
+test("a cancelled call is an error card, not a completed one", () => {
+  const tool = definePwshTool({ zod: zStub } as never);
+  const rows = tool
+    .renderResult(
+      {
+        details: {
+          ...mergedDetails,
+          output: "partial\n",
+          state: "cancelled",
+          exitCode: null,
+        },
+      },
+      { expanded: false, isPartial: false },
+      theme,
+      { command: "Start-Sleep 60" },
+    )
+    .render(100)
+    .join("\n");
+
+  expect(rows).toContain("cancelled");
+  expect(rows).not.toContain("completed");
 });
 
 test("an absent argsComplete flag still renders the pending row", () => {
@@ -1396,7 +1653,7 @@ test("an absent argsComplete flag still renders the pending row", () => {
   expect(rows.join("\n")).not.toContain("╭");
 });
 
-test("every frame row occupies the same number of columns", () => {
+test("no card row is wider than the width the host handed the renderer", () => {
   const tool = definePwshTool({ zod: zStub } as never);
   const payloads = [
     "plain ascii line\nsecond line\n",
@@ -1408,21 +1665,22 @@ test("every frame row occupies the same number of columns", () => {
       output,
       intent: undefined as string | undefined,
     })),
-    // A model-authored intent longer than the frame is the case that used to
-    // floor `frameTop`'s fill at 0 and push the top bar past the right corner.
+    // A model-authored intent longer than the card is the case that used to
+    // push a title bar past its right corner.
     {
       output: payloads[0]!,
       intent: "Explain why the deployment script keeps failing ".repeat(3),
     },
   ];
-  // 40 columns is narrower than the status label (`✓ completed · Wall: … |
-  // Timeout: 120s`), which is what made the divider row overflow.
+  // 40 columns is narrower than the status row (`✔ completed · Wall: … |
+  // Timeout: 300s`), which is what used to overflow it.
   for (const width of [60, 40]) {
     for (const { output, intent } of cases) {
       const rows = tool
         .renderResult(
           {
             details: {
+              state: "completed",
               cwd: "D:\\SessionCwd",
               sessionKey: "D:\\SessionCwd\n",
               format: "text",
@@ -1441,8 +1699,7 @@ test("every frame row occupies the same number of columns", () => {
         Bun.stringWidth(row, { countAnsiEscapeCodes: false }),
       );
 
-      expect(new Set(widths).size).toBe(1);
-      // No row may be wider than the box the host allocated for the component.
+      // The host pads rows to the box it draws, so only the upper bound is ours.
       expect(Math.max(...widths)).toBeLessThanOrEqual(width);
     }
   }
@@ -1469,23 +1726,17 @@ test("renderCall survives a non-string intent from the streamed args", () => {
   expect(complete.join("\n")).toContain("PowerShell 7");
 });
 
-test("rejects a session name whose control characters could alias another pool key", async () => {
-  // `buildSessionKey` joins cwd and session with "\n", so `("a\nb", "c")` and
-  // `("a", "b\nc")` would otherwise collide onto one process and share its state.
-  const pool = {
-    getOrCreate: () => {
-      throw new Error("pool touched for an invalid session key");
-    },
-    restart: async () => {
-      throw new Error("pool touched for an invalid session key");
-    },
-    pidFor: () => [] as number[],
-  };
+test("rejects an instance name whose control characters could alias another pool key", async () => {
+  // Pool keys are built from the instance name; a newline could make distinct
+  // names collide onto one process and share its state. The pool owns the rule
+  // and rejects before any process is spawned.
+  const pool = new PwshSessionPool();
   const result = await runPwsh(
-    { command: "Write-Output 1", session: "a\nb", cwd: process.cwd() },
-    pool as never,
+    { command: "Write-Output 1", instance: "a\nb", cwd: process.cwd() },
+    pool,
   );
 
   expect(result.isError).toBe(true);
   expect(result.text).toContain("control characters");
+  pool.disposeAll();
 });

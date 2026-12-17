@@ -1,5 +1,5 @@
+/.omp/
 node_modules/
-vendor/
 .env
 .env.*
 *.log

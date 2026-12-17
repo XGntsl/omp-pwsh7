@@ -5,7 +5,11 @@ import {
   type HostAsyncJobRunContext,
   type HostAsyncJobs,
 } from "./host-jobs";
-import { getJobManager, resetJobManager } from "./pwsh-tool";
+import {
+  configureJobsRuntime,
+  getJobsRuntime,
+  resetJobsRuntime,
+} from "./jobs-runtime";
 import {
   MAX_RETAINED_SETTLED_JOBS,
   type AdoptJobOptions,
@@ -104,29 +108,30 @@ test("feature detection requires both halves of the host surface", () => {
 test("the tool uses the host runtime when the session exposes one", () => {
   const host = fakeHost();
   // Other files in the suite leave a runtime (and its job records) behind.
-  resetJobManager();
+  configureJobsRuntime({} as PwshSessionPool);
+  resetJobsRuntime();
   try {
     // No surface on the context (stock omp): the private manager keeps jobs.
-    const local = getJobManager(undefined, {});
+    const local = getJobsRuntime({});
     expect(local.resultDelivery).toBe("self");
     // The same session later hands a context carrying the surface: with no jobs
     // started yet, the runtime upgrades instead of leaving jobs host-invisible.
-    const upgraded = getJobManager(undefined, { asyncJobs: host.surface });
+    const upgraded = getJobsRuntime({ asyncJobs: host.surface });
     expect(upgraded.resultDelivery).toBe("host");
     expect(upgraded).not.toBe(local);
   } finally {
-    resetJobManager();
+    resetJobsRuntime();
   }
 
   try {
     // A register-only surface is refused outright: without cancel, a kill would
     // be reported as a failed job and delivered as an error.
-    const registerOnly = getJobManager(undefined, {
+    const registerOnly = getJobsRuntime({
       asyncJobs: { register: () => "host-1" },
     });
     expect(registerOnly.resultDelivery).toBe("self");
   } finally {
-    resetJobManager();
+    resetJobsRuntime();
   }
 });
 
@@ -371,7 +376,7 @@ test("a session run that throws settles the job as failed", async () => {
  */
 function adoption(options: Partial<AdoptJobOptions> = {}) {
   const abortController = new AbortController();
-  const folded = Promise.withResolvers<PwshJob>();
+  const completion = Promise.withResolvers<PwshRunResult>();
   const sinks: Array<(tail: string) => void> = [];
   const adoptOptions: AdoptJobOptions = {
     command: "Start-Sleep -Seconds 30",
@@ -382,7 +387,7 @@ function adoption(options: Partial<AdoptJobOptions> = {}) {
     timeoutSec: 30,
     intent: "Sleeping then printing",
     abortController,
-    settled: folded.promise,
+    completion: completion.promise,
     onProgress: (sink) => {
       sinks.push(sink);
       return () => {
@@ -391,19 +396,24 @@ function adoption(options: Partial<AdoptJobOptions> = {}) {
       };
     },
     ...options,
+    ephemeral: options.ephemeral ?? true,
   };
-  return { adoptOptions, abortController, folded, sinks };
+  return { adoptOptions, abortController, completion, sinks };
 }
 
-/** Resolve the fold as a settled run would, then let the body's continuation run. */
+/** Settle the run as the session would, then let the body's continuation run. */
 async function settleAdoption(
-  job: PwshJob,
-  folded: { resolve(value: PwshJob): void },
+  completion: { resolve(value: PwshRunResult): void },
   status: PwshJob["status"],
 ): Promise<void> {
-  job.status = status;
-  job.endTime = job.startTime + 500;
-  folded.resolve(job);
+  completion.resolve(
+    status === "killed"
+      ? { aborted: true }
+      : status === "failed"
+        ? { response: { id: 1, output: "", exitCode: 1 } }
+        : { response: { id: 1, output: "done", exitCode: 0 } },
+  );
+  await Promise.resolve();
   await Promise.resolve();
 }
 
@@ -411,7 +421,7 @@ test("adoptJob registers the running command with the host", async () => {
   const host = fakeHost();
   const { pool, pid } = fakePool(completed("unused"));
   const runtime = new HostPwshJobs(host.surface, pool);
-  const { adoptOptions, folded, sinks } = adoption();
+  const { adoptOptions, completion, sinks } = adoption();
   const reported: string[] = [];
 
   const job = runtime.adoptJob(adoptOptions);
@@ -426,7 +436,7 @@ test("adoptJob registers the running command with the host", async () => {
   expect(job!.output).toBe("pre\n");
   // The jobs sheet reports the session the command already owns.
   expect(host.jobs[0]?.process?.pids()).toEqual([pid]);
-  expect(job!.settled).toBe(folded.promise);
+  expect(job!.settled).toBeDefined();
 
   const body = host.jobs[0]!.run({
     jobId: job!.id,
@@ -441,7 +451,7 @@ test("adoptJob registers the running command with the host", async () => {
   await Promise.resolve();
   expect(reported).toEqual(["tail\n"]);
 
-  await settleAdoption(job!, folded, "completed");
+  await settleAdoption(completion, "completed");
   expect(await body).toContain("completed");
 });
 
@@ -449,7 +459,7 @@ test("a host cancel is mirrored onto the command's own controller", async () => 
   const host = fakeHost();
   const { pool } = fakePool(completed("unused"));
   const runtime = new HostPwshJobs(host.surface, pool);
-  const { adoptOptions, abortController, folded } = adoption();
+  const { adoptOptions, abortController, completion } = adoption();
   const job = runtime.adoptJob(adoptOptions)!;
   const body = host.jobs[0]!.run({
     jobId: job.id,
@@ -465,7 +475,7 @@ test("a host cancel is mirrored onto the command's own controller", async () => 
   expect(abortController.signal.aborted).toBe(true);
 
   // A cancelled job reports cancellation instead of delivering a result.
-  await settleAdoption(job, folded, "killed");
+  await settleAdoption(completion, "killed");
   expect((await rejectionOf(body))?.message).toBe("Cancelled.");
 });
 

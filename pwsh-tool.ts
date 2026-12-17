@@ -1,74 +1,89 @@
 /**
- * `pwsh` - persistent PowerShell 7 session tool for OMP.
+ * `pwsh` - PowerShell 7 execution tool for OMP.
  *
- * One long-lived `pwsh -File runner.ps1` subprocess per (cwd, session) key.
- * State (variables, modules, location) survives across calls, so module
- * imports are paid once. Protocol and runner live in `session.ts`/`runner.ps1`.
- * Card rendering lives in `card.ts`, syntax highlighting in `syntax.ts`.
+ * A call runs in a one-shot `pwsh -File runner.ps1` subprocess unless
+ * `instance` names a persistent instance; state (variables, modules, location)
+ * survives across calls that share the name, so module imports are paid once.
+ * One-shot sessions are dropped at settlement, matching the bash tool. Protocol
+ * and runner live in `session.ts`/`runner.ps1`; card rendering in `card.ts`,
+ * syntax highlighting in `syntax.ts`.
  */
 import type {
   ExtensionAPI,
   ExtensionContext,
-  ToolExecutionStartEvent,
+  ExtensionRows,
 } from "@oh-my-pi/pi-coding-agent";
-// Host-owned pi-tui instance (OMP rewrites every `@oh-my-pi/pi-*` specifier in
-// extension sources to the module it already has loaded). Required because the
-// framed-block mark is a module-private Symbol: a copy from our own
-// node_modules would mark the component with a symbol the host never checks.
-import { markFramedBlockComponent } from "@oh-my-pi/pi-tui/render";
 import {
+  STEERED_NOTICE,
   TOOL_LABEL,
   callTitle,
   commandBlock,
-  oneLineIntent,
-  rememberIntent,
+  isPwshState,
   renderCard,
   renderPendingRow,
   type PwshRenderOptions,
   type PwshRenderResult,
   type Theme,
 } from "./card";
-import { PwshSessionPool, type PwshRunResult } from "./session";
-import { HostPwshJobs, hostAsyncJobs } from "./host-jobs";
+import { recordIntent } from "./intent";
 import {
+  PwshSessionPool,
+  namedInstanceKey,
+  type AcquiredSession,
+  type SessionHost,
+} from "./session";
+import {
+  findHostJob,
+  hostJobHint,
+  hostJobsReport,
+} from "./host-jobs";
+import {
+  DEFAULT_TIMEOUT_SEC,
   MAX_JOB_OUTPUT_CHARS,
-  PwshJobManager,
   appendPwshJobOutput,
-  finishPwshJob,
+  jobOutcome,
   jobsReport,
   type PwshJob,
-  type PwshJobStatus,
   type PwshJobsRuntime,
 } from "./job";
+import {
+  configureJobsRuntime,
+  getJobsRuntime,
+  setJobsChangedListener,
+} from "./jobs-runtime";
+import { installJobReminder } from "./job-reminder";
+import { createJobsSurface } from "./jobs-surface";
 import {
   TOOL_INTERRUPT_ABORT_REASON,
   raceForegroundWait,
   resolveAutoBackgroundWaitMs,
 } from "./auto-background";
 import {
-  DESCRIPTION_REFRESH_NOTE,
-  PWSH_COMMAND_USAGE,
-  SETTINGS_UNAVAILABLE_TEXT,
-  formatModeReport,
-  formatThresholdReport,
-  parsePwshCommand,
-  pwshArgumentCompletions,
-} from "./command";
+  busyInstanceText,
+  holderFor,
+  runInstanceVerb,
+} from "./instances";
 import {
-  describeAutoBackground,
   readAutoBackgroundSettings,
-  setAutoBackgroundEnabled,
-  setAutoBackgroundThresholdMs,
   settingsScopeOf,
 } from "./settings";
 
-const DEFAULT_TIMEOUT_SEC = 120;
 const MIN_TIMEOUT_SEC = 1;
 const MAX_TIMEOUT_SEC = 3600;
 const DEFAULT_WIDTH = 200;
 const MIN_WIDTH = 40;
 const MAX_WIDTH = 4096;
 const STREAM_PREVIEW_CHARS = 50 * 1024;
+
+/**
+ * Model-facing job contract, appended to the tool description. It mirrors
+ * bash's mental model (follow-up delivery is the only wake-up path) and states
+ * the one difference the published omp host forces: this registry is private,
+ * while bash/task/eval jobs belong to the host and stay readable through
+ * `proc://`.
+ */
+const JOB_SURFACE_DESCRIPTION =
+  'Job control: `async: true` starts a job immediately; any call still running at the auto-background threshold moves to one. { action: "list" } lists jobs with status, live pid, and output progress; { jobId } inspects one; { jobId, action: "wait" } blocks until it settles (timeout is the wait budget); { jobId, action: "kill" } stops one. This tool owns its registry: pwsh jobs are not host jobs, so the generic `wait` tool cannot see them and they are not in proc:// — wait through this tool. Host jobs (bash/task/eval) are listed too; read proc://<id> for those.';
 
 export interface PwshParams {
   command?: string;
@@ -83,102 +98,69 @@ export interface PwshParams {
   format?: "text" | "json";
   width?: number;
   timeout?: number;
-  session?: string;
+  /**
+   * Named persistent instance. Omitted, the call runs in a one-shot session
+   * dropped when the command settles; named, the instance is created on first
+   * use and reused until killed, and its state survives across calls.
+   */
+  instance?: string;
   async?: boolean;
   jobId?: string;
-  action?: "status" | "kill" | "wait";
+  action?:
+    | "status"
+    | "list"
+    | "kill"
+    | "wait"
+    | "instances"
+    | "info"
+    | "restart";
   /**
-   * Rebuild the persistent session for this cwd/session before running the
-   * command. Kills the old process tree (releasing file locks held by loaded
-   * assemblies, the `Add-Type` case) and starts a fresh, empty one.
+   * Rebuild the named instance before running the command (requires `instance`).
+   * Kills the old process tree (releasing file locks held by loaded assemblies,
+   * the `Add-Type` case) and starts a fresh, empty one.
    */
   restart?: boolean;
 }
 
+/** The one outcome a card, a job snapshot, or a text body derives from. */
+export type PwshState =
+  | "running"
+  | "steered"
+  | "cancelled"
+  | "timedOut"
+  | "dead"
+  | "failed"
+  | "killed"
+  | "completed";
+
 export interface PwshDetails {
+  state: PwshState;
   cwd: string;
   sessionKey: string;
+  /** Named instance the call ran on; absent for a one-shot session. */
+  instance?: string;
+  /** The session was one-shot and is dropped once the call settles. */
+  ephemeral?: boolean;
   format: "text" | "json";
   timeoutSec: number;
   exitCode?: number | null;
-  timedOut?: boolean;
-  dead?: boolean;
-  streaming?: boolean;
   error?: string | null;
   output?: string | null;
   wallTimeMs: number;
-  async?: boolean;
   jobId?: string;
-  status?: PwshJobStatus;
   command?: string;
+  /** Live pid of a running job's PowerShell process, when it has one. */
+  pid?: number;
+  /** Total output characters received; `output` may be a bounded tail. */
+  outputChars?: number;
+  /** Epoch ms of the last output chunk, absent when none arrived. */
+  lastOutputAt?: number;
 }
 
-interface SessionLike {
-  readonly pid: number | undefined;
-  readonly dead: boolean;
-  run(
-    req: {
-      code: string;
-      env?: Record<string, string>;
-      width?: number;
-      format?: "text" | "json";
-    },
-    opts: {
-      timeoutMs?: number;
-      signal?: AbortSignal;
-      onChunk?: (text: string) => void;
-    },
-  ): Promise<PwshRunResult>;
-}
-
-interface PwshApi {
-  getOrCreate(key: string, cwd?: string): SessionLike;
-  /** Kill and rebuild the session for `key`, returning the fresh one. */
-  restart(key: string, cwd?: string): Promise<SessionLike>;
-  /**
-   * Drop a pooled session. `tree` (the default) kills its whole process tree;
-   * `{ tree: false }` retires the runner and detaches its children, which is
-   * what the stateless mode does once a command has finished.
-   */
-  dispose(key: string, options?: { tree?: boolean }): void;
-  /** Live pid(s) of the pooled session for `key`; empty when it has none. */
-  pidFor(key: string): readonly number[];
-}
-
-/** Session key: cwd + explicit session name. Both must be newline-free (see below). */
-export function buildSessionKey(cwd: string, session?: string): string {
-  return `${cwd}\n${session ?? ""}`;
-}
-
-/**
- * Control characters that must never reach the `\n`-joined pool key: a newline
- * in `cwd` or `session` makes `(a, "b\nc")` and `("a\nb", "c")` collide onto one
- * process (`buildSessionKey`), silently sharing its variables, modules, and
- * location. Reject rather than escape — escaping would mangle every Windows path
- * and a session name has no legitimate control characters.
- */
-const SESSION_KEY_CONTROL_RE = /[\x00-\x1F\x7F]/;
-
-/**
- * Counter behind the per-call session keys of auto-background mode. Each call
- * gets its own key — and so its own process, started fresh and dropped when the
- * command settles — which is what makes the mode stateless: nothing carries
- * over between calls, and a backgrounded command cannot block a later one.
- */
-let statelessSessionSeq = 0;
-
-/** Reason `cwd`/`session` cannot form a distinct pool key, or undefined when clean. */
-function sessionKeyInputError(
-  cwd: string,
-  session?: string,
-): string | undefined {
-  if (SESSION_KEY_CONTROL_RE.test(cwd)) {
-    return `cwd may not contain control characters: ${JSON.stringify(cwd)}`;
-  }
-  if (session !== undefined && SESSION_KEY_CONTROL_RE.test(session)) {
-    return `session may not contain control characters: ${JSON.stringify(session)}`;
-  }
-  return undefined;
+/** Trimmed instance name, or undefined for a one-shot call. */
+function normalizeInstanceName(value: string | undefined): string | undefined {
+  const name = value?.trim();
+  return name ? name : undefined;
 }
 
 type PwshUpdate = {
@@ -218,22 +200,24 @@ export interface PwshAutoBackground {
   runtime?: PwshJobsRuntime;
   /**
    * Label for the adopted job. `i` is stripped from the parameters before
-   * `execute` runs (intent tracing), so the tool resolves it by call id.
+   * `execute` runs (intent tracing), so the job keeps the call id and the
+   * intent registry supplies the label.
    */
-  resolveIntent?: () => string | undefined;
+  callId?: string;
 }
 
 /** Core execute body - split out for smoke tests. */
 export async function runPwsh(
   params: PwshParams,
-  api: PwshApi,
+  sessions: SessionHost,
   onUpdate?: (update: PwshUpdate) => void,
   signal?: AbortSignal,
   autoBackground?: PwshAutoBackground,
 ): Promise<{ text: string; details: PwshDetails; isError?: boolean }> {
   const cwd = params.cwd ?? process.cwd();
   const command = params.command;
-  // A restart stands on its own: with a command it rebuilds the session first,
+  const instance = normalizeInstanceName(params.instance);
+  // A restart stands on its own: with a command it rebuilds the instance first,
   // without one it only rebuilds (the caller just needs the locks dropped).
   if (!command && !params.restart) {
     const error = "Missing command to execute.";
@@ -243,29 +227,16 @@ export async function runPwsh(
       isError: true,
     };
   }
-  // Every session-key use flows through here (foreground and restart-only); the
-  // async path keys off its job id, so it is not guarded. Fail before spawning.
-  // Auto-background mode reuses neither the `session` name nor a persistent
-  // session, so the name is not validated there (nothing keys off it).
-  const stateless = autoBackground?.enabled === true;
-  const keyError = sessionKeyInputError(
-    cwd,
-    stateless ? undefined : params.session,
-  );
-  if (keyError) {
+  // A one-shot call has no process to rebuild; the name is what makes restart
+  // meaningful. Fail before spawning anything.
+  if (params.restart && instance === undefined) {
+    const error =
+      'restart needs a named instance: pass instance: "<name>" (a one-shot call has nothing to rebuild).';
     return {
-      text: keyError,
-      details: emptyDetails(params, cwd, keyError),
+      text: error,
+      details: emptyDetails(params, cwd, error),
       isError: true,
     };
-  }
-  // A restart in stateless mode has nothing to rebuild: the previous call's
-  // process was already gone when its command finished, which is also why the
-  // file-lock case a restart exists for cannot arise.
-  if (!command && stateless) {
-    const text =
-      "Nothing to restart: pwsh.autoBackground.enabled runs every call in its own fresh session, so no state (variables, modules, location) or file lock survives between calls. Pass a command to run one.";
-    return { text, details: emptyDetails(params, cwd, "") };
   }
   const started = Date.now();
   onUpdate?.({
@@ -273,9 +244,9 @@ export async function runPwsh(
       {
         type: "text",
         text: `[pwsh] ${
-          stateless
-            ? "starting a fresh session"
-            : `${params.restart ? "restarting" : "running in"} session ${buildSessionKey(cwd, params.session)}`
+          instance === undefined
+            ? "starting a one-shot session"
+            : `${params.restart ? "restarting" : "running in"} instance '${instance}'`
         }…`,
       },
     ],
@@ -300,53 +271,72 @@ export async function runPwsh(
   const timeoutSec = normalizeTimeout(params.timeout);
   const width = normalizeWidth(params.width);
   const format = params.format === "json" ? "json" : "text";
-  const sessionKey = stateless
-    ? `auto:${++statelessSessionSeq}`
-    : buildSessionKey(cwd, params.session);
+
+  let acquired: AcquiredSession;
+  try {
+    acquired = await sessions.acquire({
+      cwd,
+      instance,
+      restart: params.restart,
+    });
+  } catch (err) {
+    const error = err instanceof Error ? err.message : String(err);
+    return {
+      text: error,
+      details: emptyDetails(params, cwd, error),
+      isError: true,
+    };
+  }
+  const {
+    session,
+    key: sessionKey,
+    created,
+    previousPid,
+    ephemeral,
+  } = acquired;
   const details: PwshDetails = {
+    state: "running",
     cwd,
     sessionKey,
+    instance,
+    ephemeral,
     format,
     timeoutSec,
     wallTimeMs: 0,
   };
 
-  let previousPid: number | undefined;
-  let session: SessionLike;
-  if (params.restart && !stateless) {
-    previousPid = api.pidFor(sessionKey)[0];
-    session = await api.restart(sessionKey, cwd);
-  } else {
-    session = api.getOrCreate(sessionKey, cwd);
-  }
-
   // Restart-only call, under the same truthiness test as the guard above: with
   // no command there is nothing left to report but the process swap.
   if (!command) {
     details.wallTimeMs = Date.now() - started;
-    const label = params.session
-      ? `session '${params.session}'`
-      : `session for ${cwd}`;
+    details.pid = session.pid;
     if (session.dead || session.pid == null) {
       const error = "the fresh pwsh process did not start";
-      details.dead = true;
+      details.state = "dead";
       details.error = error;
       return {
-        text: `Restarted ${label}, but ${error}.`,
+        text: `Restarted instance '${instance}', but ${error}.`,
         details,
         isError: true,
       };
     }
+    details.state = "completed";
     const transition =
       previousPid == null
         ? `pid ${session.pid}`
         : `pid ${previousPid} → ${session.pid}`;
+    if (created) {
+      return {
+        text: `Started instance '${instance}' (${transition}).`,
+        details,
+      };
+    }
     const reset =
       previousPid == null
-        ? "Session state (variables, modules, location) was reset."
-        : "Session state (variables, modules, location) was reset and any file lock held by the old process was released.";
+        ? "State (variables, modules, location) was reset."
+        : "State (variables, modules, location) was reset and any file lock held by the old process was released.";
     return {
-      text: `Restarted ${label} (${transition}). ${reset}`,
+      text: `Restarted instance '${instance}' (${transition}). ${reset}`,
       details,
     };
   }
@@ -365,7 +355,6 @@ export async function runPwsh(
   /** Output kept for the job record this call becomes when it backgrounds. */
   let backgroundOutput = "";
   let backgroundJob: PwshJob | undefined;
-  const backgroundSettled = Promise.withResolvers<PwshJob>();
   const progressSinks = new Set<(tail: string) => void>();
   /**
    * The run's own controller. A steering interrupt must leave the command
@@ -407,18 +396,18 @@ export async function runPwsh(
         sessionKey,
         format,
         timeoutSec,
-        streaming: true,
+        state: "running",
         output: streamPreview,
         wallTimeMs: Date.now() - started,
       },
     });
   };
 
-  // The stateless mode's counterpart to the shell bash retires when a command
-  // ends: once the run has settled, its runner is retired — but only the
-  // runner. A child the command detached (`Start-Process`) is orphaned alive,
-  // exactly as after a bash call; a cancel or a timeout already killed its tree
-  // in `session.run`. The result is already captured, so this cannot race the
+  // The one-shot counterpart to the shell bash retires when a command ends:
+  // once the run has settled, its runner is retired — but only the runner. A
+  // child the command detached (`Start-Process`) is orphaned alive, exactly as
+  // after a bash call; a cancel or a timeout already killed its tree in
+  // `session.run`. The result is already captured, so this cannot race the
   // fold or the foreground formatting.
   const runPromise = session
     .run(
@@ -438,38 +427,18 @@ export async function runPwsh(
     )
     .then(
       (res) => {
-        if (stateless) api.dispose(sessionKey, { tree: false });
+        details.pid = session.pid;
+        if (ephemeral) sessions.dispose(sessionKey, { tree: false });
         return res;
       },
       (error: unknown) => {
-        if (stateless) api.dispose(sessionKey, { tree: false });
+        details.pid = session.pid;
+        if (ephemeral) sessions.dispose(sessionKey, { tree: false });
         throw error;
       },
     );
 
   if (autoBg) {
-    // This continuation outlives the tool call once the command backgrounds:
-    // folding the outcome into the record is what its delivery reports.
-    void runPromise.then(
-      (res) => {
-        const job = backgroundJob;
-        if (!job) return;
-        finishPwshJob(job, res, runController.signal.aborted);
-        job.endTime = Date.now();
-        backgroundSettled.resolve(job);
-      },
-      // `session.run` resolves rather than rejecting, but a record must settle
-      // either way: a job stuck on `running` would never deliver its result.
-      (error: unknown) => {
-        const job = backgroundJob;
-        if (!job) return;
-        job.status = "failed";
-        job.error = error instanceof Error ? error.message : String(error);
-        job.endTime = Date.now();
-        backgroundSettled.resolve(job);
-      },
-    );
-
     const waitMs = resolveAutoBackgroundWaitMs(autoBg.thresholdMs, timeoutMs);
     const waited = await raceForegroundWait(runPromise, waitMs, signal);
     if (waited.outcome === "threshold" || waited.outcome === "steer") {
@@ -479,13 +448,15 @@ export async function runPwsh(
           command,
           cwd,
           sessionKey,
+          instance,
+          ephemeral: instance === undefined,
           startTime: started,
           output: backgroundOutput,
           timeoutSec,
           intent: params.i,
-          resolveIntent: autoBg.resolveIntent,
+          callId: autoBg.callId,
           abortController: runController,
-          settled: backgroundSettled.promise,
+          completion: runPromise,
           onProgress: (sink) => {
             progressSinks.add(sink);
             return () => {
@@ -504,9 +475,12 @@ export async function runPwsh(
         // teardown): a later turn abort must not kill a background command.
         unbridgeAbort();
         details.wallTimeMs = Date.now() - started;
+        const pids = sessions.pidFor(job.sessionKey);
+        const jobState = jobDetails(job, params, cwd, "", pids);
+        if (waited.outcome === "steer") jobState.state = "steered";
         return {
-          text: autoBackgroundedText(job, waited.outcome === "steer"),
-          details: jobDetails(job, params, cwd, ""),
+          text: autoBackgroundedText(job, waited.outcome === "steer", pids),
+          details: jobState,
         };
       }
     }
@@ -522,20 +496,25 @@ export async function runPwsh(
   details.wallTimeMs = wallTimeMs;
 
   if (runResult.busy) {
+    const holder = holderFor(autoBackground?.runtime, sessionKey);
+    const who = holder ? `job '${holder.id}'` : "another command";
+    const text =
+      instance === undefined
+        ? `Session busy (${who} is still running); retry later`
+        : busyInstanceText(instance, holder);
+    details.state = "failed";
     return {
-      text:
-        runResult.error ??
-        "session busy (another command is running); retry later",
+      text,
       details,
       isError: true,
     };
   }
   if (runResult.dead) {
-    details.dead = true;
+    details.state = "dead";
     details.error = runResult.error;
     details.output = runResult.partialOutput;
     return {
-      text: `pwsh process died (session rebuilt)${runResult.error ? `: ${runResult.error}` : ""}${
+      text: `pwsh process died (${instance === undefined ? "one-shot session gone" : `instance '${instance}' will restart empty on its next use`})${runResult.error ? `: ${runResult.error}` : ""}${
         runResult.partialOutput ? `\n${runResult.partialOutput}` : ""
       }`,
       details,
@@ -543,10 +522,10 @@ export async function runPwsh(
     };
   }
   if (runResult.timedOut) {
-    details.timedOut = true;
+    details.state = "timedOut";
     details.output = runResult.partialOutput;
     return {
-      text: `Command timed out (${timeoutSec}s; process tree killed)${runResult.partialOutput ? `\n${runResult.partialOutput}` : ""}`,
+      text: `Command timed out (${timeoutSec}s; process tree killed${instance === undefined ? "" : `; instance '${instance}' state was reset`})${runResult.partialOutput ? `\n${runResult.partialOutput}` : ""}`,
       details,
       isError: true,
     };
@@ -556,12 +535,16 @@ export async function runPwsh(
     // The loop's own steering/IRC reason, from the global symbol registry.
     const isMessageInterruption =
       signal?.reason === TOOL_INTERRUPT_ABORT_REASON;
+    details.state = "cancelled";
     const msg = isMessageInterruption
       ? "Command interrupted by message."
       : "Command cancelled.";
     return {
       text: `${msg}${runResult.partialOutput ? `\nPartial output:\n${runResult.partialOutput}` : ""}`,
       details,
+      // A steer only ends the wait (auto-backgrounding detaches it); a real
+      // cancellation is an error, as bash's ToolAbortError is.
+      isError: !isMessageInterruption,
     };
   }
 
@@ -569,6 +552,10 @@ export async function runPwsh(
   details.exitCode = resp?.exitCode ?? null;
   details.error = resp?.error ?? null;
   details.output = resp?.output ?? null;
+  details.state =
+    resp?.error || (details.exitCode != null && details.exitCode !== 0)
+      ? "failed"
+      : "completed";
 
   // Full output passes through untruncated: the host's wrapToolWithMetaNotice
   // spill (tools.artifactSpillThreshold, default 50 KB) saves oversized
@@ -586,13 +573,16 @@ export async function runPwsh(
   const notices: string[] = [];
   if (params.restart) {
     notices.push(
-      stateless
-        ? `Fresh session (pid ${session.pid}); pwsh.autoBackground.enabled starts every call in its own process, so there was nothing to restart`
-        : previousPid == null
-          ? `Session restarted (pid ${session.pid})`
-          : `Session restarted (pid ${previousPid} → ${session.pid})`,
+      previousPid == null
+        ? `Instance '${instance}' started (pid ${session.pid})`
+        : `Instance '${instance}' restarted (pid ${previousPid} → ${session.pid})`,
     );
   }
+  notices.push(
+    instance === undefined
+      ? `Session: one-shot (pid ${details.pid ?? session.pid})`
+      : `Instance: ${instance} (pid ${details.pid ?? session.pid})`,
+  );
   if (resp?.exitCode !== null && resp?.exitCode !== undefined) {
     notices.push(`Exit code: ${resp.exitCode}`);
   }
@@ -609,9 +599,13 @@ function emptyDetails(
   cwd: string,
   error: string,
 ): PwshDetails {
+  const instance = normalizeInstanceName(params.instance);
   return {
+    state: error ? "failed" : "completed",
     cwd,
-    sessionKey: buildSessionKey(cwd, params.session),
+    sessionKey: instance === undefined ? "" : namedInstanceKey(instance),
+    instance,
+    ephemeral: instance === undefined,
     format: params.format === "json" ? "json" : "text",
     timeoutSec: normalizeTimeout(params.timeout),
     error,
@@ -628,13 +622,44 @@ function normalizeTimeout(value: number | undefined): number {
   );
 }
 
+/**
+ * "1.2k chars, last 2.0s ago" — separates a silently working job from a dead
+ * one. A command whose pipeline only emits at exit shows `none yet` while its
+ * pid is alive; without the pid a caller reads that emptiness as death and
+ * starts a duplicate.
+ */
+function outputProgressText(job: PwshJob, now = Date.now()): string {
+  const chars = job.outputChars ?? job.output.length;
+  const size =
+    chars < 1000
+      ? `${chars} chars`
+      : chars < 1_000_000
+        ? `${(chars / 1000).toFixed(1)}k chars`
+        : `${(chars / 1_000_000).toFixed(1)}M chars`;
+  if (chars === 0) return job.status === "running" ? "none yet" : "none";
+  const age =
+    job.lastOutputAt != null
+      ? `, last ${((now - job.lastOutputAt) / 1000).toFixed(1)}s ago`
+      : "";
+  return `${size}${age}${job.outputTruncated ? " (tail window)" : ""}`;
+}
+
 /** Shared status/wait snapshot text for one job (terminal or in-flight). */
-function jobSnapshotText(job: PwshJob): string {
-  const durationSec = ((job.endTime ?? Date.now()) - job.startTime) / 1000;
+function jobSnapshotText(
+  job: PwshJob,
+  pids: readonly number[],
+  now = Date.now(),
+): string {
+  const durationSec = ((job.endTime ?? now) - job.startTime) / 1000;
+  const facts = [`${jobOutcome(job)}, ${durationSec.toFixed(1)}s`];
+  if (pids.length > 0) facts.push(`pid ${pids.join(", ")}`);
   return [
-    `Job '${job.id}' (${job.status}, ${durationSec.toFixed(1)}s)`,
+    `Job '${job.id}' (${facts.join(", ")})`,
+    job.instance ? `Instance: ${job.instance}` : "Session: one-shot",
     job.exitCode != null ? `Exit code: ${job.exitCode}` : undefined,
-    job.output.trim() ? `Output:\n${job.output.trim()}` : undefined,
+    `cwd: ${job.cwd}`,
+    `Output: ${outputProgressText(job, now)}`,
+    job.output.trim() ? job.output.trim() : undefined,
     job.error ? `Error: ${job.error}` : undefined,
   ]
     .filter(Boolean)
@@ -652,7 +677,7 @@ function hostWaitText(job: PwshJob): string {
     1000
   ).toFixed(1);
   return [
-    `Job '${job.id}' ${job.status} in ${elapsedSec}s.`,
+    `Job '${job.id}' ${jobOutcome(job)} in ${elapsedSec}s.`,
     `Its output is delivered as a background result; re-read it with { jobId: "${job.id}" } if it is not in context.`,
   ].join("\n");
 }
@@ -663,22 +688,40 @@ function normalizeWidth(value: number | undefined): number {
 }
 
 /**
- * LLM-facing body for a call that auto-backgrounded. States the job's kill
- * deadline (already partly spent: the deadline counts the whole run) and that
- * the command is on its own now — in auto-background mode every call owns a
- * process, so a later call neither waits for this job nor shares its state.
+ * Bash's `formatBackgroundNotice` sentence — same deadline phrasing, same
+ * follow-up delivery promise, same no-poll list — with the pwsh job handle and
+ * its live pid. Sharing the wording is what makes "backgrounded" mean the same
+ * thing in both shells; only the job id and the process kind differ.
  */
-function autoBackgroundedText(job: PwshJob, steered: boolean): string {
+function backgroundNoticeText(job: PwshJob, pids: readonly number[]): string {
   const deadline =
     job.timeoutSec > 0
       ? ` (killed once it has run ${job.timeoutSec}s in total; \`timeout: 0\` disables the deadline)`
       : " (no deadline)";
+  const pidText = pids.length > 0 ? ` (pid ${pids.join(", ")})` : "";
+  const target = job.instance ? ` on instance '${job.instance}'` : "";
+  return `Backgrounded as job ${job.id}${target}${pidText}${deadline}; its output is injected into the conversation as a follow-up the moment it finishes. Do NOT poll for it (no \`sleep\`, \`ps\`, \`pgrep\`, \`top\`, \`pidwait\`, log tailing): every poll is a wasted turn. Do other work, or end your reply and wait to be woken.`;
+}
+
+/** The pwsh-specific control surface, appended after the shared notice. */
+function jobControlHint(jobId: string): string {
+  return `Inspect with { jobId: "${jobId}" }, wait with { jobId: "${jobId}", action: "wait" }, stop with { jobId: "${jobId}", action: "kill" }, or list every job with { action: "list" }.`;
+}
+
+/**
+ * LLM-facing body for a call that auto-backgrounded: the bash notice plus the
+ * pwsh handle. The steer prefix is pwsh-only (an incoming message detached the
+ * running command); it still reads as the same notice.
+ */
+function autoBackgroundedText(
+  job: PwshJob,
+  steered: boolean,
+  pids: readonly number[],
+): string {
   return [
-    steered
-      ? "Backgrounded early to handle an incoming message; the command keeps running."
-      : undefined,
-    `Backgrounded as job ${job.id}${deadline}; it keeps running in its own PowerShell process and its output is delivered as a follow-up when it finishes. Do NOT poll for it (no \`sleep\`/retry loops, log tailing): every poll is a wasted turn — do other work, or end your reply and wait to be woken.`,
-    `Inspect with { jobId: "${job.id}" }, wait with { jobId: "${job.id}", action: "wait" }, or stop with { jobId: "${job.id}", action: "kill" }.`,
+    steered ? STEERED_NOTICE : undefined,
+    backgroundNoticeText(job, pids),
+    jobControlHint(job.id),
   ]
     .filter(Boolean)
     .join("\n");
@@ -690,18 +733,34 @@ function jobDetails(
   params: PwshParams,
   cwd: string,
   error = job.error ?? "",
+  pids: readonly number[] = [],
 ): PwshDetails {
   return {
     ...emptyDetails(params, cwd, error),
-    async: true,
+    state: stateOfJob(job),
+    sessionKey: job.sessionKey,
+    instance: job.instance,
+    ephemeral: job.ephemeral,
     jobId: job.id,
-    status: job.status,
     command: job.command,
     output: job.output,
     exitCode: job.exitCode,
     timeoutSec: job.timeoutSec,
     wallTimeMs: (job.endTime ?? Date.now()) - job.startTime,
+    pid: pids[0],
+    outputChars: job.outputChars ?? job.output.length,
+    lastOutputAt: job.lastOutputAt,
   };
+}
+
+/** The card's outcome for one job record; the record's flags disambiguate. */
+function stateOfJob(job: PwshJob): PwshState {
+  if (job.status === "running") return "running";
+  if (job.status === "killed") return "killed";
+  if (job.status === "completed") return "completed";
+  if (job.dead) return "dead";
+  if (job.timedOut) return "timedOut";
+  return "failed";
 }
 
 // ---------------------------------------------------------------------------
@@ -709,202 +768,45 @@ function jobDetails(
 // through `card.ts` (host instance of pi-tui, see the import at the top).
 // ---------------------------------------------------------------------------
 
-/** Footer key for the pwsh job count. One key per extension feature. */
-const JOBS_STATUS_KEY = "pwsh-jobs";
-
-/**
- * Intent per tool-call id, for labels read long after `execute` returned.
- *
- * The args-keyed memo (`card.ts`) cannot serve those: the host may hand
- * `execute` a *copy* of the args (`transformToolCallArguments` clamps
- * `timeout`, `deobfuscateToolArguments` rebuilds the object), while the id is
- * the same value in both places — `tool_execution_start.toolCallId` and
- * `execute`'s first argument.
- */
-const intentsByCallId = new Map<string, string>();
-
-/** Call ids whose intent stays addressable; a label is read within a job's life. */
-const MAX_REMEMBERED_CALLS = 64;
-
-/** Record one call's intent under its id, evicting the oldest ids past the cap. */
-function rememberCallIntent(toolCallId: string, intent: string): void {
-  if (toolCallId.length === 0 || intent.length === 0) return;
-  // Re-insert so the eviction order stays "least recently recorded".
-  intentsByCallId.delete(toolCallId);
-  intentsByCallId.set(toolCallId, intent);
-  while (intentsByCallId.size > MAX_REMEMBERED_CALLS) {
-    const oldest = intentsByCallId.keys().next();
-    if (oldest.done) return;
-    intentsByCallId.delete(oldest.value);
-  }
-}
-
-/**
- * Live UI context, captured from the first tool event. Hook status is
- * push-based — the host renders the last string it was handed and polls
- * nothing — so the context is kept to refresh the footer when a job settles
- * with no tool event of its own.
- */
-let jobsStatusCtx: ExtensionContext | undefined;
-
-/**
- * Publish the pwsh job count in the footer, clearing the segment at zero.
- *
- * The host's own job badge reads `AsyncJobManager` (bash/task/eval jobs) and
- * cannot see the extension's pool, so the count goes out as a hook status
- * (`ctx.ui.setStatus` → the status line's `status` segment).
- */
-function refreshJobsStatus(ctx?: ExtensionContext): void {
-  // Only a UI-bearing context may own the footer slot. A subagent session
-  // re-binds this module's factories without re-importing it, so module state
-  // is shared with the child — and the child's context reports `hasUI: false`
-  // against a no-op UI (`runner.ts`: `#uiContext !== noOpUIContext`). Letting
-  // it overwrite the slot would freeze the interactive footer, because the
-  // reset a settling job writes would land on that no-op UI.
-  if (ctx?.hasUI === true) jobsStatusCtx = ctx;
-  const ui = jobsStatusCtx?.ui;
-  if (!ui) return;
-  const running =
-    jobsRuntime?.listJobs().filter((job) => job.status === "running").length ??
-    0;
-  ui.setStatus(
-    JOBS_STATUS_KEY,
-    running > 0 ? `pwsh ${running} running` : undefined,
-  );
-}
-
-/**
- * Footer count and `/pwsh` listing for the pwsh pool.
- *
- * `tool_execution_start` also captures the card title's intent: the event
- * carries the host's own `intent` plus the exact args object the renderers
- * receive *after* intent tracing stripped `i` (see `card.ts` `intentsByArgs`).
- *
- * The `typeof` guards keep the test stubs working: `definePwshTool` is also
- * called with a schema-only host object, where neither bus exists.
- */
-function installJobsUi(pi: ExtensionAPI): void {
-  // The listener outlives the runtime it was installed on: `refreshJobsStatus`
-  // reads whatever runtime is current, so a later host-backed swap keeps the
-  // footer live.
-  jobsChangedListener = () => refreshJobsStatus();
-  jobsRuntime?.setJobsChangedListener(jobsChangedListener);
-  if (typeof pi.on === "function") {
-    pi.on(
-      "tool_execution_start",
-      (event: ToolExecutionStartEvent, ctx: ExtensionContext) => {
-        if (event.toolName !== "pwsh") return;
-        rememberIntent(event.args, event.intent);
-        rememberCallIntent(event.toolCallId, oneLineIntent(event.intent));
-        refreshJobsStatus(ctx);
-      },
-    );
-    pi.on("tool_execution_end", (event, ctx) => {
-      if (event.toolName === "pwsh") refreshJobsStatus(ctx);
-    });
-  }
-  if (typeof pi.registerCommand === "function") {
-    // `/pwsh` is both the jobs listing and the tool's settings surface: the
-    // `/settings` panel cannot show settings an extension registered (see
-    // `command.ts`), so the mode switch and the threshold are edited here.
-    pi.registerCommand("pwsh", {
-      description:
-        "List PowerShell background jobs, or configure the tool (/pwsh mode on|off, /pwsh threshold 30s)",
-      getArgumentCompletions: (prefix: string) =>
-        pwshArgumentCompletions(prefix ?? ""),
-      handler: async (args: string, ctx: ExtensionContext) => {
-        refreshJobsStatus(ctx);
-        const command = parsePwshCommand(args ?? "");
-        const scope = settingsScopeOf(pi);
-        const notify = (text: string) => ctx.ui.notify(text, "info");
-        switch (command.kind) {
-          case "jobs":
-            notify(jobsReport(getJobManager(undefined, ctx).listJobs()));
-            return;
-          case "help":
-            notify(PWSH_COMMAND_USAGE);
-            return;
-          case "showMode":
-          case "setMode": {
-            if (
-              command.kind === "setMode" &&
-              !setAutoBackgroundEnabled(scope, command.enabled)
-            ) {
-              notify(SETTINGS_UNAVAILABLE_TEXT);
-              return;
-            }
-            // Read back rather than echoing the argument, so the report shows
-            // what the layers resolved (a project config can still outrank the
-            // global write).
-            notify(
-              formatModeReport(describeAutoBackground(scope)) +
-                (command.kind === "setMode"
-                  ? `\n${DESCRIPTION_REFRESH_NOTE}`
-                  : ""),
-            );
-            return;
-          }
-          case "showThreshold":
-          case "setThreshold":
-          case "resetThreshold": {
-            if (
-              command.kind !== "showThreshold" &&
-              !setAutoBackgroundThresholdMs(
-                scope,
-                command.kind === "setThreshold"
-                  ? command.thresholdMs
-                  : undefined,
-              )
-            ) {
-              notify(SETTINGS_UNAVAILABLE_TEXT);
-              return;
-            }
-            notify(
-              formatThresholdReport(describeAutoBackground(scope)) +
-                (command.kind === "showThreshold"
-                  ? ""
-                  : `\n${DESCRIPTION_REFRESH_NOTE}`),
-            );
-            return;
-          }
-          case "unknown":
-            notify(
-              `Unknown /pwsh argument '${command.token}'.\n\n${PWSH_COMMAND_USAGE}`,
-            );
-            return;
-        }
-      },
-    });
-  }
-}
-
 export function definePwshTool(pi: ExtensionAPI) {
-  // Ensure the background job manager is initialized and bound to the host ExtensionAPI.
-  installJobsUi(pi);
+  // Bind the extension-scoped pool and runtime source, then wire the human
+  // surface (footer + /pwsh). The start listener records each call's intent so
+  // the tool can still label a job by call id.
+  configureJobsRuntime(getPool(), pi);
+  createJobsSurface({
+    pi,
+    pool: getPool(),
+    getRuntime: (ctx) => getJobsRuntime(ctx),
+    setChangedListener: setJobsChangedListener,
+    onCallStart: (event) => {
+      recordIntent({
+        toolCallId: event.toolCallId,
+        args: event.args,
+        intent: event.intent,
+      });
+    },
+  }).install();
+  // The footer count is for the human; a running job must also stay visible on
+  // every tool result, or the model forgets it and starts a duplicate.
+  installJobReminder(pi, (ctx) => getJobsRuntime(ctx));
   const z = pi.zod;
   // The effective settings instance carrying every config layer. Read once here
   // for the description, and per call for the switch itself, so a config edit
   // (or a settings-panel toggle) applies without reloading the extension. A
   // test stub without `pi.pi` reports the documented defaults.
   const settingsScope = settingsScopeOf(pi);
-  const initialAutoBackground = readAutoBackgroundSettings(settingsScope);
   return {
     name: "pwsh",
     label: TOOL_LABEL,
-    description: initialAutoBackground.enabled
-      ? // The switch means "bash mode": with it on, this tool is stateless the
-        // same way the built-in bash tool is, which is what lets a call
-        // background without holding anything a later call needs.
-        "Execute PowerShell 7 commands, one fresh session per call (pwsh.autoBackground.enabled, the bash-like mode): nothing (variables, modules, location) persists between calls, so write self-contained commands. The session's runner exits when the command settles, but a process it detaches with `Start-Process` keeps running, as it would after a bash call; its output is not captured, so run work whose output matters as the command itself (let it auto-background, or pass `async: true`). A command still running after " +
-        `${Math.round(initialAutoBackground.thresholdMs / 1000)}s (or 1s before \`timeout\`, if sooner) moves to a background job that keeps running in its own process, its output arriving as a follow-up. ` +
-        "A timeout or a `kill` cancels the whole process tree instead. `session` and `restart` have no effect in this mode. Supports text (Out-String) and JSON (ConvertTo-Json) output formats."
-      : "Execute commands in a persistent PowerShell 7 session. Modules/variables/cwd persist across calls (Import-Module is paid once). Supports text (Out-String) and JSON (ConvertTo-Json) output formats. Set restart:true to rebuild the session first (drops its state and releases file locks held by loaded assemblies).",
+    description:
+      `Execute PowerShell 7 commands. A call runs in a one-shot session unless \`instance\` names a persistent instance: one-shot state (variables, modules, location) is discarded when the command settles; a named instance keeps it across calls that reuse the name, so name one when a module import must be paid once or a variable set earlier is needed. \`action: "instances"\` lists named instances (state, pid, cwd, holder), \`"info"\` shows one, \`"kill"\` and \`"restart"\` manage an idle instance; they refuse while a command or job holds it. \`restart: true\` rebuilds the named instance before running (releases file locks held by loaded assemblies, e.g. an Add-Type output; state is lost). A backgrounded command or \`async: true\` job owns its instance until it settles: a one-shot session is discarded then, a named instance is kept. A timeout, kill, or restart kills the process tree, so a named instance restarts empty on its next use; a process detached with \`Start-Process\` keeps running. \`async\` defers finite results but keeps the deadline (default ${DEFAULT_TIMEOUT_SEC}s); \`timeout: 0\` for watchers and long jobs. When auto-backgrounding is enabled (the default), a foreground call that outstays the threshold (60s by default, or 1s before \`timeout\`, if sooner) moves to a background job; its result arrives automatically as a follow-up message. NEVER poll.` +
+      ` ${JOB_SURFACE_DESCRIPTION} Supports text (Out-String) and JSON (ConvertTo-Json) output formats.`,
     // 常驻顶层 schema：避免工具被藏进 xd:// 设备目录，模型可直接调用。
     loadMode: "essential" as const,
-    // Merge call+result into one frame like built-in tools: the pending call
-    // renders the command block; once the result lands the same slot redraws
-    // as the full frame (status title + command + output). Read by
-    // ToolExecutionComponent via the wrapper proxy (tool-execution.ts:1012).
+    // Merge call+result into one card like built-in tools: the pending call
+    // renders the command rows; once the result lands the same slot redraws
+    // with status and output. Read by the host's `legacyPresenter`
+    // (`ui/tools/legacy.ts`) through the wrapper proxy.
     mergeCallAndResult: true as boolean,
     // Auto-backgrounding also makes the call steerable: an incoming message must
     // be able to detach a running command instead of waiting it out (bash does
@@ -930,17 +832,19 @@ export function definePwshTool(pi: ExtensionAPI) {
         .boolean()
         .optional()
         .describe(
-          "run command asynchronously in the background; returns immediately with jobId and delivers results automatically",
+          "defer finite results but keep the deadline; returns immediately with the job id and delivers the output as a follow-up",
         ),
       jobId: z
         .string()
         .optional()
-        .describe("job ID of an async background job to inspect or stop"),
+        .describe(
+          "job ID of a background job to inspect, wait for, or stop (omit it for action 'list')",
+        ),
       action: z
-        .enum(["status", "kill", "wait"])
+        .enum(["status", "list", "kill", "wait", "instances", "info", "restart"])
         .optional()
         .describe(
-          "action for background job: 'status' to inspect, 'kill' to stop, 'wait' to block until it settles (timeout bounds the wait, default 120s, 0 waits indefinitely)",
+          `background jobs: 'list' every job (no jobId needed), 'status' (default when jobId is given), 'kill' with jobId, 'wait' with jobId (timeout bounds the wait, default ${DEFAULT_TIMEOUT_SEC}s, 0 waits indefinitely). Instances: 'instances' lists named instances; 'info' with instance inspects one; 'kill'/'restart' with instance act on an idle instance (they refuse while a command or job holds it)`,
         ),
       cwd: z
         .string()
@@ -964,19 +868,19 @@ export function definePwshTool(pi: ExtensionAPI) {
         .number()
         .optional()
         .describe(
-          `timeout in seconds; 0 disables; default ${DEFAULT_TIMEOUT_SEC}; range ${MIN_TIMEOUT_SEC}-${MAX_TIMEOUT_SEC}`,
+          `timeout in seconds; 0 disables the command deadline; nonzero values are clamped to ${MIN_TIMEOUT_SEC}-${MAX_TIMEOUT_SEC}; default ${DEFAULT_TIMEOUT_SEC}`,
         ),
-      session: z
+      instance: z
         .string()
         .optional()
         .describe(
-          "custom session name to isolate the process pool; ignored while pwsh.autoBackground.enabled is on, where every call already gets its own process",
+          "named persistent instance: omitted runs a one-shot session dropped at settle; named reuses (or creates) that instance, keeping variables, modules, and location across calls. The name fixes cwd on first use",
         ),
       restart: z
         .boolean()
         .optional()
         .describe(
-          "restart the persistent session for this cwd/session: the old pwsh process tree is killed - releasing file locks held by loaded assemblies (e.g. an Add-Type output file) and aborting any command still running on that session - and a fresh empty one starts; with command the command then runs in the fresh session, without one the call only restarts; unnecessary while pwsh.autoBackground.enabled is on, where every call already runs in a fresh process",
+          "rebuild the named instance before running: kill its process tree (releasing file locks held by loaded assemblies, e.g. an Add-Type output file, and aborting any command still running on it), then start it empty; with command the command runs in the fresh instance, without one the call only restarts. Requires instance: one-shot calls have nothing to rebuild",
         ),
     }),
     async execute(
@@ -989,22 +893,111 @@ export function definePwshTool(pi: ExtensionAPI) {
       ctx?: ExtensionContext,
     ): Promise<PwshToolResult> {
       const pool = getPool();
-      const jm = getJobManager(pi, ctx);
+      const jm = getJobsRuntime(ctx);
       const cwd = params.cwd ?? process.cwd();
+      const instance = normalizeInstanceName(params.instance);
 
       if (params.restart && (params.action || params.jobId || params.async)) {
         const err =
-          "'restart' rebuilds the persistent session and cannot be combined with 'action', 'jobId', or 'async'.";
+          "'restart' rebuilds a named instance and cannot be combined with 'action', 'jobId', or 'async'.";
         return toolText(err, emptyDetails(params, cwd, err), true);
       }
 
+      // action: "instances" — the named-instance roster, shared with /pwsh.
+      if (params.action === "instances") {
+        if (params.command) {
+          const err = "action 'instances' does not take a command.";
+          return toolText(err, emptyDetails(params, cwd, err), true);
+        }
+        if (params.jobId) {
+          const err =
+            "action 'instances' lists instances and does not take a jobId.";
+          return toolText(err, emptyDetails(params, cwd, err), true);
+        }
+        const result = await runInstanceVerb(pool, jm, { kind: "list" });
+        return toolText(
+          result.text,
+          emptyDetails(params, cwd, result.isError ? result.text : ""),
+          result.isError,
+        );
+      }
+
+      // action: "info" / "kill" / "restart" with an instance — management
+      // verbs that never run a command. A running command or job owns the
+      // instance, so management refuses rather than killing it silently.
+      if (
+        params.action === "info" ||
+        params.action === "restart" ||
+        (params.action === "kill" && params.jobId === undefined)
+      ) {
+        if (params.command) {
+          const err = `action '${params.action}' does not take a command.`;
+          return toolText(err, emptyDetails(params, cwd, err), true);
+        }
+        if (params.jobId) {
+          const err = `Pass either jobId or instance, not both (action '${params.action}').`;
+          return toolText(err, emptyDetails(params, cwd, err), true);
+        }
+        if (instance === undefined) {
+          const err = `Missing instance for action '${params.action}'.`;
+          return toolText(err, emptyDetails(params, cwd, err), true);
+        }
+        const result = await runInstanceVerb(pool, jm, {
+          kind:
+            params.action === "info"
+              ? "info"
+              : params.action === "kill"
+                ? "kill"
+                : "restart",
+          name: instance,
+        });
+        return toolText(
+          result.text,
+          {
+            ...emptyDetails(params, cwd, result.isError ? result.text : ""),
+            pid: result.pid,
+          },
+          result.isError,
+        );
+      }
+
+      // action: "list" — discovery without a jobId. Reuses the `/pwsh` listing,
+      // plus the live pid, so a caller can correlate the job with the OS
+      // process instead of scanning process tables.
+      if (params.action === "list") {
+        if (instance !== undefined) {
+          const err =
+            "action 'list' lists background jobs and does not take instance; use action 'instances' for named instances.";
+          return toolText(err, emptyDetails(params, cwd, err), true);
+        }
+        const jobs = jm.listJobs();
+        const pwshIds = new Set(jobs.map((job) => job.id));
+        const sections = [
+          jobsReport(jobs, Date.now(), (job) => jm.pidsFor(job)),
+        ];
+        // The host's own roster (bash/task/eval) is a read-only extra: it makes
+        // this listing the session's job view without pretending pwsh can
+        // control those jobs — reading one is `read proc://<id>`.
+        const hostRows = hostJobsReport(ctx, pwshIds);
+        if (hostRows) sections.push(hostRows);
+        return toolText(sections.join("\n\n"), emptyDetails(params, cwd, ""));
+      }
+
       if (params.action && !params.jobId) {
-        const err = `Missing jobId for action '${params.action}'.`;
+        const err =
+          instance !== undefined
+            ? `action '${params.action}' takes a jobId, not an instance; instance management uses 'instances', 'info', 'kill', or 'restart'.`
+            : `Missing jobId for action '${params.action}'.`;
         return toolText(err, emptyDetails(params, cwd, err), true);
       }
 
       // Branch 1: Job control via jobId
       if (params.jobId) {
+        if (instance !== undefined) {
+          const err =
+            "Pass either jobId or instance, not both: a job handle controls a background job, an instance name controls the shell it runs on.";
+          return toolText(err, emptyDetails(params, cwd, err), true);
+        }
         // Job handle shared by all three actions. Resolving it up front matters
         // for the wait: `disposeAll` (session shutdown) clears the job map, so a
         // lookup taken after the settle would report not-found for a job the
@@ -1019,7 +1012,9 @@ export function definePwshTool(pi: ExtensionAPI) {
           }
           // killJob mutates the handle in place, so `job` carries the killed state.
           jm.killJob(job.id);
-          const text = `PowerShell background job '${job.id}' killed.`;
+          const text = job.instance
+            ? `PowerShell background job '${job.id}' killed; instance '${job.instance}' was reset and will start empty on its next use.`
+            : `PowerShell background job '${job.id}' killed.`;
           return toolText(text, jobDetails(job, params, cwd, ""));
         }
 
@@ -1046,13 +1041,17 @@ export function definePwshTool(pi: ExtensionAPI) {
                 : `Wait timed out after ${budgetSec}s`;
             const text = [
               `${reason}; job '${pendingJob.id}' is still running (${elapsedSec}s).`,
+              `Progress: ${outputProgressText(pendingJob)}`,
               pendingJob.output.trim()
                 ? `Output so far:\n${pendingJob.output.trim()}`
                 : undefined,
             ]
               .filter(Boolean)
               .join("\n");
-            return toolText(text, jobDetails(pendingJob, params, cwd, ""));
+            return toolText(
+              text,
+              jobDetails(pendingJob, params, cwd, "", jm.pidsFor(pendingJob)),
+            );
           }
           if (waited && jm.resultDelivery === "host") {
             // The host manager owns delivery for these jobs: it posts the
@@ -1069,13 +1068,22 @@ export function definePwshTool(pi: ExtensionAPI) {
 
         // Default, action: "status", or a wait that already settled
         if (!job) {
+          // A host job id (bash/task/eval) is not a failure: point at the
+          // surface that owns it instead of claiming it does not exist.
+          const hostJob = findHostJob(ctx, params.jobId);
+          if (hostJob) {
+            return toolText(
+              hostJobHint(hostJob, params.action),
+              emptyDetails(params, cwd, ""),
+            );
+          }
           const err = `Job '${params.jobId}' not found.`;
           return toolText(err, emptyDetails(params, cwd, err), true);
         }
 
         return toolText(
-          jobSnapshotText(job),
-          jobDetails(job, params, cwd),
+          jobSnapshotText(job, jm.pidsFor(job)),
+          jobDetails(job, params, cwd, undefined, jm.pidsFor(job)),
           job.status === "failed",
         );
       }
@@ -1086,36 +1094,57 @@ export function definePwshTool(pi: ExtensionAPI) {
           const err = "Missing command to execute in async mode.";
           return toolText(err, emptyDetails(params, cwd, err), true);
         }
+        // A named instance must exist and be idle before a job takes it over:
+        // the command will own it until settlement.
+        if (instance !== undefined) {
+          try {
+            pool.named(instance, cwd);
+          } catch (err) {
+            const text = err instanceof Error ? err.message : String(err);
+            return toolText(text, emptyDetails(params, cwd, text), true);
+          }
+          const snapshot = pool.instance(instance);
+          if (snapshot?.state === "running") {
+            const text = busyInstanceText(
+              instance,
+              holderFor(jm, snapshot.key),
+            );
+            return toolText(text, emptyDetails(params, cwd, text), true);
+          }
+        }
         const job = jm.startJob({
           command: params.command,
           cwd,
+          instance,
           intent: params.i,
           // `i` is stripped from the parameters before `execute` runs (intent
-          // tracing), so the label is recovered from what the
-          // `tool_execution_start` hook recorded for this call id — by delivery
-          // time, always there. Read by id rather than by the args object: the
-          // host may hand `execute` a copy of the args (see `intentsByCallId`).
-          resolveIntent: () => intentsByCallId.get(toolCallId),
+          // tracing), so the job keeps the call id and the registry supplies the
+          // label by then. The id is stable even when `execute` gets an args
+          // copy (`transformToolCallArguments`, `deobfuscateToolArguments`).
+          callId: toolCallId,
           env: params.env,
           format: params.format,
           width: params.width,
           timeoutSec: normalizeTimeout(params.timeout),
         });
 
+        const pids = jm.pidsFor(job);
         const text = [
-          `Background job '${job.id}' started.`,
-          `Command: ${job.command}`,
-          `The result will be delivered automatically upon completion. Wait with { jobId: "${job.id}", action: "wait" }, inspect with { jobId: "${job.id}" }, or stop with { jobId: "${job.id}", action: "kill" }.`,
+          // Same result shape bash returns for `async: true`.
+          backgroundNoticeText(job, pids),
+          jobControlHint(job.id),
         ].join("\n");
 
         return toolText(text, {
           ...emptyDetails(params, cwd, ""),
-          async: true,
+          state: "running",
+          sessionKey: job.sessionKey,
           jobId: job.id,
-          status: "running",
           command: job.command,
           output: "",
           timeoutSec: job.timeoutSec,
+          pid: pids[0],
+          outputChars: 0,
         });
       }
 
@@ -1125,9 +1154,9 @@ export function definePwshTool(pi: ExtensionAPI) {
       const out = await runPwsh(params, pool, onUpdate, signal, {
         ...readAutoBackgroundSettings(settingsScope),
         runtime: jm,
-        // `i` is stripped from the parameters before `execute` runs (intent
-        // tracing), so the adopted job's label is resolved by call id.
-        resolveIntent: () => intentsByCallId.get(toolCallId),
+        // Same reason as `startJob`: the adopted job's label comes from the
+        // intent registry by call id.
+        callId: toolCallId,
       });
       return toolText(out.text, out.details, out.isError);
     },
@@ -1135,36 +1164,35 @@ export function definePwshTool(pi: ExtensionAPI) {
       // Session lifecycle cleanup: kill pwsh subprocesses on shutdown so no
       // orphan processes survive the omp session.
       if (event.reason === "shutdown") {
-        getJobManager(undefined, ctx).disposeAll();
+        getJobsRuntime(ctx).disposeAll();
         getPool().disposeAll();
       }
     },
     renderCall(args: PwshParams, options: PwshRenderOptions, theme: Theme) {
       // While the model is still emitting the arguments, show the inline pending
-      // row (grep/glob style: one line, no card) instead of a frame — a
-      // half-streamed command must not draw a card, and neither the intent nor the
-      // cwd have finished arriving. Marked as framed so the host adds neither
-      // padding nor its state tint; the leading column is ours, like the
-      // `Text(text, 1, 0)` those built-ins return.
+      // row (grep/glob style: one line, no card body) instead of a card — a
+      // half-streamed command must not draw one, and neither the intent nor the
+      // cwd have finished arriving.
       // Resolved here, not inside `render`: the host calls this hook while the
-      // streamed args still carry `i`, and only paints the returned component
-      // later (often never, once a fast result replaces it) — a title computed
-      // lazily would miss its only chance to be remembered.
+      // streamed args still carry `i`, and only paints the returned rows later
+      // (often never, once a fast result replaces it) — a title computed lazily
+      // would miss its only chance to be remembered.
       const label = callTitle(args);
       if (options.argsComplete !== true) {
-        return markFramedBlockComponent({
+        return {
           render: () => [renderPendingRow(theme, label)],
-        });
+        } satisfies ExtensionRows;
       }
-      return markFramedBlockComponent({
+      // A rows object is drawn inside the host's custom-tool box: the title row
+      // and the command rows only, no frame of our own.
+      return {
         render: (width: number) =>
           commandBlock(theme, width, args.command ?? "", {
             label,
             cwd: args.cwd,
-            closed: true,
             expanded: options.expanded === true,
           }),
-      });
+      } satisfies ExtensionRows;
     },
     renderResult(
       result: PwshRenderResult,
@@ -1173,26 +1201,27 @@ export function definePwshTool(pi: ExtensionAPI) {
       args?: PwshParams,
     ) {
       const d = result.details;
-      if (!d) {
-        // Partial/pending result (onUpdate fired, no details yet): args are
-        // complete by now, so keep the command block visible.
+      if (!d || !isPwshState(d.state)) {
+        // Partial/pending result: the host coerces an update that carried no
+        // details to `{}` (`coerceToolResult`), so `details` can be truthy and
+        // still not be a PwshDetails. Args are complete by now, so keep the
+        // command visible instead of drawing a status row without a state.
         const label = callTitle(args);
-        return markFramedBlockComponent({
+        return {
           render: (width: number) =>
             commandBlock(theme, width, args?.command ?? "", {
               label,
               cwd: args?.cwd,
-              closed: true,
               expanded: options.expanded === true,
             }),
-        });
+        } satisfies ExtensionRows;
       }
       const displayDetails = {
         ...d,
         timeoutSec: d.timeoutSec ?? normalizeTimeout(args?.timeout),
       };
       const label = callTitle(args);
-      return markFramedBlockComponent({
+      return {
         render: (width: number) => {
           const effectiveCommand = args?.command || d.command || "";
           return renderCard(theme, width, effectiveCommand, displayDetails, {
@@ -1201,10 +1230,9 @@ export function definePwshTool(pi: ExtensionAPI) {
             cwd: args?.cwd,
             expanded: options.expanded === true,
             isPartial: options.isPartial === true,
-            isError: result.isError === true,
           });
         },
-      });
+      } satisfies ExtensionRows;
     },
   };
 }
@@ -1217,67 +1245,8 @@ function getPool(): PwshSessionPool {
   return pool;
 }
 
-/**
- * The subset of the host context runtime selection reads. Declared structurally
- * because `asyncJobs` exists only on patched omp — the published
- * `ExtensionContext` this extension compiles against has no such field, and a
- * stock session never sets it.
- */
-export type JobsRuntimeContext = ExtensionContext | { asyncJobs?: unknown };
+// The tool module owns the extension's pool; bind it before any listener or
+// early inspector asks for the runtime. `definePwshTool` later adds the host
+// handle.
+configureJobsRuntime(getPool());
 
-/** The background-job runtime in use, created from the first context that has one. */
-let jobsRuntime: PwshJobsRuntime | null = null;
-/** Footer refresh callback, kept across a runtime swap (see `installJobsUi`). */
-let jobsChangedListener: (() => void) | undefined;
-let jobsPi: ExtensionAPI | undefined;
-
-/**
- * Pick the job runtime from the session's capabilities, and return it.
- *
- * With omp's scoped async-job surface (`ctx.asyncJobs`) pwsh jobs are first
- * class: a jobs-sheet row with the live pid and progress, the session's
- * running-job cap, cancellation from either side, and host-owned completion
- * delivery. Stock omp exposes no such surface, so the private
- * {@link PwshJobManager} keeps the feature working there.
- *
- * The choice is made on the first call carrying a context — starting a job
- * requires one — and the local runtime is only replaced while it holds no jobs,
- * so an upgrade can never orphan a record.
- */
-export function getJobManager(
-  pi?: ExtensionAPI,
-  ctx?: JobsRuntimeContext,
-): PwshJobsRuntime {
-  if (pi) jobsPi = pi;
-  const host = hostAsyncJobs(ctx);
-  if (!jobsRuntime) {
-    jobsRuntime = createJobsRuntime(host);
-  } else if (
-    host &&
-    jobsRuntime.resultDelivery === "self" &&
-    jobsRuntime.listJobs().length === 0
-  ) {
-    jobsRuntime = createJobsRuntime(host);
-  }
-  // The private manager delivers its own asides, so it needs the API handle;
-  // a runtime created before `definePwshTool` ran must still be injected.
-  if (pi && jobsRuntime instanceof PwshJobManager) {
-    jobsRuntime.setExtensionApi(pi);
-  }
-  return jobsRuntime;
-}
-
-function createJobsRuntime(
-  host: ReturnType<typeof hostAsyncJobs>,
-): PwshJobsRuntime {
-  const runtime: PwshJobsRuntime = host
-    ? new HostPwshJobs(host, getPool())
-    : new PwshJobManager(getPool(), jobsPi);
-  runtime.setJobsChangedListener(jobsChangedListener);
-  return runtime;
-}
-
-export function resetJobManager(): void {
-  jobsRuntime?.disposeAll();
-  jobsRuntime = null;
-}

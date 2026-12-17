@@ -6,9 +6,17 @@ import {
   raceForegroundWait,
   resolveAutoBackgroundWaitMs,
 } from "./auto-background";
-import { PwshJobManager, type PwshJobsRuntime } from "./job";
+import { PwshJobManager, jobLabel, type PwshJobsRuntime } from "./job";
+import { recordIntent } from "./intent";
 import { runPwsh, type PwshAutoBackground } from "./pwsh-tool";
-import type { PwshRunOptions, PwshRunResult, PwshSessionPool } from "./session";
+import {
+  namedInstanceKey,
+  type PwshInstanceSnapshot,
+  type PwshRunOptions,
+  type PwshRunResult,
+  type PwshSessionPool,
+  type SessionHost,
+} from "./session";
 
 /** A command that never finishes on its own — only an abort or the test ends it. */
 const pending = <T>() => new Promise<T>(() => {});
@@ -17,6 +25,9 @@ const pending = <T>() => new Promise<T>(() => {});
 const OK: PwshRunResult = {
   response: { id: 1, output: "done", exitCode: 0 },
 };
+
+/** One-shot keys are unique across the whole pool, as they are in `session.ts`. */
+let fakeOneShotSeq = 0;
 
 interface FakeApiOptions {
   /** Settles the command; defaults to a command only an abort can end. */
@@ -37,6 +48,7 @@ function fakeApi(options: FakeApiOptions = {}) {
   const seen: { signal?: AbortSignal } = {};
   const keys: string[] = [];
   const disposed: string[] = [];
+  const instances = new Map<string, PwshInstanceSnapshot>();
   let sink: ((text: string) => void) | undefined;
   const session = {
     pid: 4242,
@@ -61,16 +73,45 @@ function fakeApi(options: FakeApiOptions = {}) {
     disposed,
     emit: (text: string) => sink?.(text),
     api: {
-      getOrCreate: (key: string) => {
+      acquire: async ({ cwd, instance, restart }) => {
+        if (instance === undefined) {
+          const key = `auto:${++fakeOneShotSeq}`;
+          keys.push(key);
+          return { key, session, created: false, ephemeral: true };
+        }
+        const key = namedInstanceKey(instance);
         keys.push(key);
-        return session;
+        if (restart) {
+          return {
+            key,
+            session,
+            created: false,
+            previousPid: 1111,
+            ephemeral: false,
+          };
+        }
+        let snapshot = instances.get(instance);
+        const created = snapshot === undefined;
+        if (!snapshot) {
+          snapshot = {
+            name: instance,
+            key,
+            cwd,
+            pid: 4242,
+            state: "idle",
+            dead: false,
+            createdAt: Date.now(),
+            lastUsedAt: Date.now(),
+          };
+          instances.set(instance, snapshot);
+        }
+        return { key, session, created, ephemeral: false };
       },
-      restart: async () => session,
+      pidFor: () => [4242],
       dispose: (key: string) => {
         disposed.push(key);
       },
-      pidFor: () => [4242],
-    },
+    } satisfies SessionHost,
   };
 }
 
@@ -144,6 +185,7 @@ test("threshold elapse backgrounds the command and folds its result later", asyn
     initialChunks: ["pre\n"],
   });
   const delivered: Array<{ customType?: string }> = [];
+  recordIntent({ toolCallId: "call_steer", intent: "Run long build" });
   const jobs = new PwshJobManager(
     {} as PwshSessionPool,
     {
@@ -156,7 +198,7 @@ test("threshold elapse backgrounds the command and folds its result later", asyn
     enabled: true,
     thresholdMs: 10,
     runtime: jobs,
-    resolveIntent: () => "Run long build",
+    callId: "call_steer",
   };
 
   const result = await runPwsh(
@@ -168,15 +210,17 @@ test("threshold elapse backgrounds the command and folds its result later", asyn
   );
 
   expect(result.text).toContain("Backgrounded as job");
-  // The bash-aligned mode: the command owns its process, so nothing is held.
-  expect(result.text).toContain("its own PowerShell process");
+  // Same delivery promise as bash's background notice: a follow-up, not a poll.
+  expect(result.text).toContain(
+    "its output is injected into the conversation as a follow-up",
+  );
   expect(keys[0]?.startsWith("auto:")).toBe(true);
-  expect(result.details.async).toBe(true);
-  expect(result.details.status).toBe("running");
+  expect(result.details.state).toBe("running");
   const job = jobs.getJob(result.details.jobId ?? "");
   expect(job?.status).toBe("running");
-  // `i` was stripped from the parameters, so the label comes from the resolver.
-  expect(job?.resolveIntent?.()).toBe("Run long build");
+  // `i` was stripped from the parameters, so the label comes from the registry.
+  expect(job?.callId).toBe("call_steer");
+  expect(jobLabel(job!)).toBe("Run long build");
   // Output produced before adoption seeds the record; later output appends.
   expect(job?.output).toBe("pre\n");
   emit("post\n");
@@ -187,7 +231,7 @@ test("threshold elapse backgrounds the command and folds its result later", asyn
   settled.resolve({ response: { id: 1, output: "pre\npost\n", exitCode: 0 } });
   await job?.settled;
   expect(job?.status).toBe("completed");
-  // The command's process is retired once it finishes — the stateless mode's
+  // The command's process is retired once it finishes — the one-shot
   // counterpart to the process bash drops when its command ends.
   expect(disposed).toEqual([keys[0]]);
   // A settled adopted job delivers its own aside, like a started job.
@@ -215,7 +259,8 @@ test("steering backgrounds early and keeps the command running", async () => {
   expect(result.text).toContain(
     "Backgrounded early to handle an incoming message",
   );
-  expect(result.details.status).toBe("running");
+  // The card reads this to draw the same sentence bash shows in its Output pane.
+  expect(result.details.state).toBe("steered");
   const job = jobs.getJob(result.details.jobId ?? "");
   expect(job?.status).toBe("running");
 
@@ -239,6 +284,8 @@ test("a cancellation kills the command instead of backgrounding it", async () =>
   const result = await run;
 
   expect(result.text).toContain("Command cancelled");
+  expect(result.isError).toBe(true);
+  expect(result.details.state).toBe("cancelled");
   expect(seen.signal?.aborted).toBe(true);
   expect(jobs.listJobs()).toHaveLength(0);
 });
@@ -263,7 +310,7 @@ test("no adoption slot falls back to waiting the command out", async () => {
   const result = await run;
 
   expect(result.text).toContain("done");
-  expect(result.details.async).toBeUndefined();
+  expect(result.details.state).toBe("completed");
   expect(result.details.exitCode).toBe(0);
 });
 
@@ -325,11 +372,11 @@ test("auto-backgrounding off keeps the plain foreground contract", async () => {
   const result = await run;
 
   expect(result.text).toContain("done");
-  expect(result.details.async).toBeUndefined();
+  expect(result.details.state).toBe("completed");
   expect(jobs.listJobs()).toHaveLength(0);
 });
 
-test("each call in auto-background mode gets its own session, dropped at the end", async () => {
+test("each one-shot call gets its own session, dropped at the end", async () => {
   const first = fakeApi({ result: Promise.resolve(OK) });
   const second = fakeApi({ result: Promise.resolve(OK) });
   const jobs = new PwshJobManager({} as PwshSessionPool);
@@ -366,7 +413,7 @@ test("each call in auto-background mode gets its own session, dropped at the end
   expect(jobs.listJobs()).toHaveLength(0);
 });
 
-test("auto-background mode isolates calls even without a job runtime", async () => {
+test("one-shot calls isolate without a job runtime", async () => {
   const { api, keys, disposed } = fakeApi({ result: Promise.resolve(OK) });
 
   const result = await runPwsh(
@@ -378,27 +425,29 @@ test("auto-background mode isolates calls even without a job runtime", async () 
   );
 
   expect(result.text).toContain("done");
-  expect(result.details.async).toBeUndefined();
+  expect(result.details.state).toBe("completed");
   expect(keys[0]).toMatch(/^auto:\d+$/);
   expect(disposed).toEqual([keys[0]]);
 });
 
-test("the session name is ignored in auto-background mode", async () => {
-  const { api, keys } = fakeApi({ result: Promise.resolve(OK) });
+test("an instance name is honored while auto-backgrounding is on", async () => {
+  const { api, keys, disposed } = fakeApi({ result: Promise.resolve(OK) });
 
-  await runPwsh(
-    // A name that could not form a pool key: unused in this mode, so harmless.
-    { command: "Write-Output 'done'", session: "we\nird" },
+  const result = await runPwsh(
+    { command: "Write-Output 'done'", instance: "build" },
     api,
     undefined,
     undefined,
     { enabled: true, thresholdMs: DEFAULT_AUTO_BACKGROUND_THRESHOLD_MS },
   );
 
-  expect(keys[0]).toMatch(/^auto:\d+$/);
+  expect(result.text).toContain("Instance: build (pid 4242)");
+  expect(keys[0]).toBe("instance:build");
+  // A named instance survives the call; only its one-shot counterpart is dropped.
+  expect(disposed).toEqual([]);
 });
 
-test("a restart in auto-background mode says there is nothing to rebuild", async () => {
+test("a restart without an instance is rejected", async () => {
   const { api, keys } = fakeApi();
   const jobs = new PwshJobManager({} as PwshSessionPool);
 
@@ -408,23 +457,23 @@ test("a restart in auto-background mode says there is nothing to rebuild", async
     runtime: jobs,
   });
 
-  expect(only.text).toContain("Nothing to restart");
-  expect(only.isError).toBeUndefined();
-  // Nothing was spawned for a restart that has no session to rebuild.
+  expect(only.text).toContain("restart needs a named instance");
+  expect(only.isError).toBe(true);
+  // Nothing was spawned for a restart that has no instance to rebuild.
   expect(keys).toHaveLength(0);
 });
 
-test("a restart alongside a command reports the fresh session", async () => {
+test("a restart alongside a command reports the rebuilt instance", async () => {
   const { api } = fakeApi({ result: Promise.resolve(OK) });
 
   const result = await runPwsh(
-    { command: "Write-Output 'done'", restart: true },
+    { command: "Write-Output 'done'", instance: "build", restart: true },
     api,
     undefined,
     undefined,
     { enabled: true, thresholdMs: DEFAULT_AUTO_BACKGROUND_THRESHOLD_MS },
   );
 
-  expect(result.text).toContain("Fresh session (pid 4242)");
-  expect(result.text).toContain("there was nothing to restart");
+  expect(result.text).toContain("Instance 'build' restarted (pid 1111 → 4242)");
+  expect(result.text).toContain("Instance: build (pid 4242)");
 });

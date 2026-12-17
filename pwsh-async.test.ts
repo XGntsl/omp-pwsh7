@@ -2,17 +2,19 @@ import { expect, setDefaultTimeout, test } from "bun:test";
 import type { ExtensionAPI } from "@oh-my-pi/pi-coding-agent";
 import {
   definePwshTool,
-  getJobManager,
-  resetJobManager,
   runPwsh,
 } from "./pwsh-tool";
+import { getJobsRuntime, resetJobsRuntime } from "./jobs-runtime";
 import {
+  MAX_RUNNING_JOBS,
   MAX_RETAINED_SETTLED_JOBS,
   PwshJobManager,
+  appendPwshJobOutput,
   jobLabel,
+  jobsReport,
   type PwshJob,
 } from "./job";
-import { PwshSessionPool } from "./session";
+import { PwshSessionPool, type PwshRunResult } from "./session";
 
 // Real background jobs spawn real sessions; bun's 5s default is a machine-speed
 // budget, not an assertion.
@@ -40,17 +42,24 @@ const zStub = {
   boolean: schema,
 };
 
+/** The unicode symbol preset's keys the card reads (`theme/symbols.ts`). */
+const SYMBOLS: Record<string, string> = {
+  "status.success": "✔",
+  "status.error": "✘",
+  "status.warning": "⚠",
+  "status.running": "⟳",
+  "status.aborted": "⏹",
+  "status.pending": "⏳",
+  "sep.dot": " · ",
+  "lang.shell": "💻",
+};
+
 const theme = {
   fg: (_color: string, text: string) => `\x1b[38;5;244m${text}\x1b[0m`,
-  boxRound: {
-    topLeft: "╭",
-    topRight: "╮",
-    bottomLeft: "╰",
-    bottomRight: "╯",
-    horizontal: "─",
-    vertical: "│",
+  symbols: {
+    symbol: (key: string) => SYMBOLS[key] ?? "",
+    langIcon: (lang: string | undefined) => (lang === "powershell" ? "💻" : ""),
   },
-  boxSharp: { teeLeft: "┤", teeRight: "├", horizontal: "─" },
 };
 
 type SentMessage = { message: unknown; options: unknown };
@@ -196,13 +205,12 @@ test("starts an async job immediately without blocking and delivers result via s
   });
 
   // Tool execution returns immediately with running state
-  expect(res.content[0]?.text).toContain("Background job");
+  expect(res.content[0]?.text).toContain("Backgrounded as job");
   const details = res.details;
-  expect(details.async).toBe(true);
-  expect(details.status).toBe("running");
+  expect(details.state).toBe("running");
 
   // Await deterministic job settlement promise without using real wall-clock sleeps
-  const job = getJobManager().getJob(jobId);
+  const job = getJobsRuntime().getJob(jobId);
   expect(job).toBeDefined();
   await job?.settled;
 
@@ -233,7 +241,7 @@ test("starts an async job immediately without blocking and delivers result via s
     expect(msg.details.label).toBe("Testing async execution");
   }
   expect(job?.intent).toBe("Testing async execution");
-  expect(job?.timeoutSec).toBe(120);
+  expect(job?.timeoutSec).toBe(300);
   expect(delivery.options).toEqual({ deliverAs: "aside", triggerTurn: true });
 });
 
@@ -257,7 +265,7 @@ test("can inspect status and kill a running async job", async () => {
   );
 
   expect(statusRes.content[0]?.text).toContain(jobId);
-  expect(statusRes.details.status).toBe("running");
+  expect(statusRes.details.state).toBe("running");
 
   // Kill the job
   const killRes = await tool.execute(
@@ -271,7 +279,7 @@ test("can inspect status and kill a running async job", async () => {
   );
 
   expect(killRes.content[0]?.text).toContain("killed");
-  expect(killRes.details.status).toBe("killed");
+  expect(killRes.details.state).toBe("killed");
 
   // Verify ergonomic card rendering for running async job (Case 1: No body, direct status bottom)
   const runningRows = tool
@@ -285,12 +293,10 @@ test("can inspect status and kill a running async job", async () => {
 
   expect(runningCard).toContain("running");
   expect(runningCard).toContain(jobId);
-  // Ergonomic check: No divider followed by bottom border (no double bottom lines)
-  expect(runningCard).not.toContain("├───");
+  // Rules only: the host band is the card's frame, so no corners or bars.
+  expect(runningCard).not.toMatch(/[╭╮╰╯│├┤]/);
+  // The labelled status rule closes the card.
   expect(runningRows[runningRows.length - 1]).toContain("running");
-  expect(
-    Bun.stripANSI(runningRows[runningRows.length - 1]!).startsWith("╰"),
-  ).toBe(true);
 
   // Verify ergonomic card rendering for killed job (Case 1 with fallback title and command context)
   const killedRows = tool
@@ -307,17 +313,14 @@ test("can inspect status and kill a running async job", async () => {
   expect(killedCard).toContain(`Kill job ${jobId}`);
   // Ergonomic check: Displays the cancelled command from details even though args.command was empty
   expect(killedCard).toContain("Start-Sleep");
-  // Ergonomic check: Closing line has the status directly
+  // Ergonomic check: the status row closes the card
   expect(killedRows[killedRows.length - 1]).toContain("killed");
-  expect(
-    Bun.stripANSI(killedRows[killedRows.length - 1]!).startsWith("╰"),
-  ).toBe(true);
 
-  // Ensure all rows have exact same visual column width
+  // No row may be wider than the width the host handed the renderer.
   const widths = killedRows.map((r) =>
     Bun.stringWidth(r, { countAnsiEscapeCodes: false }),
   );
-  expect(new Set(widths).size).toBe(1);
+  expect(Math.max(...widths)).toBeLessThanOrEqual(80);
 });
 
 test("handles command interruption by message gracefully", async () => {
@@ -405,7 +408,7 @@ test("reports accurate status and wall time when inspecting a finished job", asy
   const { jobId } = await startJob("call_async_short", {
     command: "Write-Output 'quick'",
   });
-  await getJobManager().getJob(jobId)?.settled;
+  await getJobsRuntime().getJob(jobId)?.settled;
 
   // Inspect status of completed job
   const statusRes = await tool.execute(
@@ -415,7 +418,7 @@ test("reports accurate status and wall time when inspecting a finished job", asy
     undefined,
   );
   expect(statusRes.details.wallTimeMs).toBeGreaterThanOrEqual(0);
-  expect(statusRes.details.status).toBe("completed");
+  expect(statusRes.details.state).toBe("completed");
 
   // Attempt to kill already completed job
   const killAfterDone = await tool.execute(
@@ -427,7 +430,7 @@ test("reports accurate status and wall time when inspecting a finished job", asy
   expect(killAfterDone.content[0]?.text).toContain(
     "is not running (status: completed)",
   );
-  expect(killAfterDone.details.status).toBe("completed");
+  expect(killAfterDone.details.state).toBe("completed");
 });
 
 test("callLabel sanitizes multi-line jobId and prevents visual frame splitting", () => {
@@ -438,6 +441,7 @@ test("callLabel sanitizes multi-line jobId and prevents visual frame splitting",
     .renderResult(
       {
         details: {
+          state: "completed",
           cwd: process.cwd(),
           sessionKey: "k",
           format: "text",
@@ -493,14 +497,13 @@ test("strips control sequences from job output and error text in the card body",
     .renderResult(
       {
         details: {
+          state: "completed",
           cwd: process.cwd(),
           sessionKey: "k",
           format: "text",
           timeoutSec: 120,
           wallTimeMs: 12,
-          async: true,
           jobId: "pwsh_clean",
-          status: "completed",
           output: `before ${evil} after\n`,
         },
       },
@@ -524,14 +527,13 @@ test("strips control sequences from the jobId tag in the status row", () => {
     .renderResult(
       {
         details: {
+          state: "running",
           cwd: process.cwd(),
           sessionKey: "k",
           format: "text",
           timeoutSec: 120,
           wallTimeMs: 5,
-          async: true,
           jobId: evilJobId,
-          status: "running",
           command: "Start-Sleep 10",
           output: "",
         },
@@ -555,14 +557,13 @@ test("renders failed async job with failed indicator rather than false completed
     .renderResult(
       {
         details: {
+          state: "failed",
           cwd: process.cwd(),
           sessionKey: "k",
           format: "text",
           timeoutSec: 120,
           wallTimeMs: 1500,
-          async: true,
           jobId: "pwsh_fail",
-          status: "failed",
         },
       },
       { expanded: false },
@@ -576,9 +577,35 @@ test("renders failed async job with failed indicator rather than false completed
   expect(card).not.toContain("✓ completed");
 });
 
+test("renders a timed-out job as timed out, not failed", () => {
+  const tool = definePwshTool({ zod: zStub } as never);
+  const rows = tool
+    .renderResult(
+      {
+        details: {
+          state: "timedOut",
+          cwd: process.cwd(),
+          sessionKey: "k",
+          format: "text",
+          timeoutSec: 1,
+          wallTimeMs: 1_200,
+          exitCode: null,
+        },
+      },
+      { expanded: false },
+      theme,
+      { jobId: "pwsh_slow", action: "status" },
+    )
+    .render(100);
+
+  const card = rows.join("\n");
+  expect(card).toContain("timed out");
+  expect(card).not.toContain("failed");
+});
+
 test("injects pi into existing jobManager singleton and sends completion", async () => {
   // Simulate early access without pi (e.g. shutdown hook or inspect before tool run)
-  const earlyJm = getJobManager();
+  const earlyJm = getJobsRuntime();
   expect(earlyJm).toBeDefined();
 
   // Now define tool with valid pi
@@ -586,7 +613,7 @@ test("injects pi into existing jobManager singleton and sends completion", async
   const { jobId } = await startJob("call_early_singleton", {
     command: "Write-Output 'singleton notified'",
   });
-  await getJobManager().getJob(jobId)?.settled;
+  await getJobsRuntime().getJob(jobId)?.settled;
 
   expect(sentMessages.length).toBeGreaterThan(0);
   expect(messageText(sentMessages[0])).toContain("singleton notified");
@@ -598,7 +625,7 @@ test("truncates large job output in deliverCompletion prompt to prevent context 
   const { jobId } = await startJob("call_large_output", {
     command: "'A' * 30000",
   });
-  await getJobManager().getJob(jobId)?.settled;
+  await getJobsRuntime().getJob(jobId)?.settled;
 
   expect(sentMessages.length).toBe(1);
   const content = messageText(sentMessages[0]);
@@ -612,7 +639,7 @@ test("preserves original timeoutSec when inspecting job status", async () => {
     command: "Write-Output 'timeout test'",
     timeout: 300,
   });
-  await getJobManager().getJob(jobId)?.settled;
+  await getJobsRuntime().getJob(jobId)?.settled;
 
   const statusRes = await tool.execute(
     "call_check_timeout",
@@ -655,16 +682,16 @@ test("returns immediately when signal is already aborted without executing comma
   expect(res.content[0]?.text).toContain("Command cancelled");
 });
 
-test("normalizes default timeout to 120s and allows 0 to disable timeout", async () => {
+test("normalizes default timeout to bash's 300s and allows 0 to disable it", async () => {
   const { startJob } = makeTool();
 
   // Start with default timeout (omitted)
   const defaultStart = await startJob("call_default_timeout", {
     command: "Write-Output 'default timeout'",
   });
-  expect(defaultStart.res.details?.timeoutSec).toBe(120);
-  const defaultJob = getJobManager().getJob(defaultStart.jobId);
-  expect(defaultJob?.timeoutSec).toBe(120);
+  expect(defaultStart.res.details?.timeoutSec).toBe(300);
+  const defaultJob = getJobsRuntime().getJob(defaultStart.jobId);
+  expect(defaultJob?.timeoutSec).toBe(300);
   await defaultJob?.settled;
 
   // Start with 0 timeout (disabled)
@@ -673,7 +700,7 @@ test("normalizes default timeout to 120s and allows 0 to disable timeout", async
     timeout: 0,
   });
   expect(zeroStart.res.details?.timeoutSec).toBe(0);
-  const zeroJob = getJobManager().getJob(zeroStart.jobId);
+  const zeroJob = getJobsRuntime().getJob(zeroStart.jobId);
   expect(zeroJob?.timeoutSec).toBe(0);
   await zeroJob?.settled;
 });
@@ -687,7 +714,7 @@ test("sanitizes async completion notification label and preserves command in sta
   });
 
   expect(res.details.command).toBe(multiLineCmd);
-  await getJobManager().getJob(jobId)?.settled;
+  await getJobsRuntime().getJob(jobId)?.settled;
 
   expect(sentMessages.length).toBe(1);
   const msg = sentMessages[0]?.message;
@@ -722,7 +749,7 @@ test("action 'wait' blocks until the job settles and claims the result without a
   );
 
   // Terminal state proves the call blocked until settlement, not that it peeked.
-  expect(waitRes.details.status).toBe("completed");
+  expect(waitRes.details.state).toBe("completed");
   expect(waitRes.content[0]?.text).toContain("wait-finished");
   // The explicit waiter returns the result itself; the auto-delivery must not
   // push the same output a second time as an aside.
@@ -741,12 +768,12 @@ test("a wait timeout detaches the waiter so a later completion still delivers", 
     undefined,
     undefined,
   );
-  expect(waitRes.details.status).toBe("running");
+  expect(waitRes.details.state).toBe("running");
   expect(waitRes.content[0]?.text).toContain("still running");
   expect(sentMessages.length).toBe(0);
 
   // The detached waiter must not swallow the completion notice.
-  await getJobManager().getJob(jobId)?.settled;
+  await getJobsRuntime().getJob(jobId)?.settled;
   expect(sentMessages.length).toBe(1);
 });
 
@@ -815,12 +842,12 @@ test("abort signal interrupts 'wait' action and detaches waiter so later complet
   controller.abort();
   const waitRes = await waitPromise;
 
-  expect(waitRes.details.status).toBe("running");
+  expect(waitRes.details.state).toBe("running");
   expect(waitRes.content[0]?.text).toContain("Wait aborted");
   expect(waitRes.content[0]?.text).toContain("still running");
   expect(sentMessages.length).toBe(0);
 
-  await getJobManager().getJob(jobId)?.settled;
+  await getJobsRuntime().getJob(jobId)?.settled;
   expect(sentMessages.length).toBe(1);
 });
 
@@ -838,7 +865,7 @@ test("action 'wait' with timeout: 0 waits indefinitely until job completion", as
     undefined,
   );
 
-  expect(waitRes.details.status).toBe("completed");
+  expect(waitRes.details.state).toBe("completed");
   expect(waitRes.content[0]?.text).toContain("zero-timeout-finished");
   expect(sentMessages.length).toBe(0);
 });
@@ -849,7 +876,7 @@ test("action 'wait' on an already settled job returns the shared snapshot withou
     command: "Write-Output 'settled-before-wait'",
   });
 
-  await getJobManager().getJob(jobId)?.settled;
+  await getJobsRuntime().getJob(jobId)?.settled;
   // The job completed with no waiter attached, so the aside went out once.
   expect(sentMessages.length).toBe(1);
 
@@ -870,7 +897,7 @@ test("action 'wait' on an already settled job returns the shared snapshot withou
   );
   expect(waitRes.content[0]?.text).toBe(statusRes.content[0]?.text);
   expect(waitRes.details).toEqual(statusRes.details);
-  expect(waitRes.details.status).toBe("completed");
+  expect(waitRes.details.state).toBe("completed");
   expect(waitRes.content[0]?.text).toContain("settled-before-wait");
   expect(sentMessages.length).toBe(1);
 });
@@ -890,10 +917,29 @@ test("action 'wait' surfaces a failed job as an error result instead of an aside
 
   // The failure is the point of waiting: it must reach the model as isError,
   // and the suppressed aside must not re-deliver it.
-  expect(waitRes.details.status).toBe("failed");
+  expect(waitRes.details.state).toBe("failed");
   expect(waitRes.isError).toBe(true);
   expect(waitRes.content[0]?.text).toContain("boom-failed");
   expect(sentMessages.length).toBe(0);
+});
+
+test("a timed-out job settles as timed out, not just failed", async () => {
+  const { tool, startJob } = makeTool();
+  const { jobId } = await startJob("call_timeout_start", {
+    command: "Start-Sleep -Seconds 5",
+    timeout: 1,
+  });
+
+  const waited = await tool.execute(
+    "call_timeout_wait",
+    { jobId, action: "wait", timeout: 10 },
+    undefined,
+    undefined,
+  );
+
+  expect(waited.details.state).toBe("timedOut");
+  expect(waited.content[0]?.text).toContain("timed out");
+  expect(waited.isError).toBe(true);
 });
 
 test("a wait racing job-manager disposal reports the killed job instead of not-found", async () => {
@@ -911,10 +957,10 @@ test("a wait racing job-manager disposal reports the killed job instead of not-f
     undefined,
     undefined,
   );
-  resetJobManager();
+  resetJobsRuntime();
   const waitRes = await waitPromise;
 
-  expect(waitRes.details.status).toBe("killed");
+  expect(waitRes.details.state).toBe("killed");
   expect(waitRes.isError).toBeFalsy();
   expect(waitRes.content[0]?.text).toContain(`Job '${jobId}'`);
 });
@@ -949,7 +995,7 @@ test("an async job that calls exit N fails with that code instead of reporting s
   );
 
   expect(waitRes.details.exitCode).toBe(4);
-  expect(waitRes.details.status).toBe("failed");
+  expect(waitRes.details.state).toBe("failed");
   expect(waitRes.isError).toBe(true);
   expect(waitRes.content[0]?.text).toContain("job-before-exit");
   expect(waitRes.content[0]?.text).toContain("Exit code: 4");
@@ -969,7 +1015,7 @@ test("an async job that calls exit 0 still reports success", async () => {
   );
 
   expect(waitRes.details.exitCode).toBe(0);
-  expect(waitRes.details.status).toBe("completed");
+  expect(waitRes.details.state).toBe("completed");
   expect(waitRes.isError).toBeFalsy();
   expect(waitRes.content[0]?.text).toContain("zero-ok");
 });
@@ -977,7 +1023,7 @@ test("an async job that calls exit 0 still reports success", async () => {
 test("publishes the pwsh job count in the footer and clears it when the pool drains", async () => {
   const { startJob, fireStart, ui } = makeTool();
   // Drop anything an earlier test left running so the count is exact.
-  getJobManager().disposeAll();
+  getJobsRuntime().disposeAll();
 
   const { jobId } = await startJob("call_footer_count", {
     command: "Start-Sleep -Milliseconds 400",
@@ -992,13 +1038,13 @@ test("publishes the pwsh job count in the footer and clears it when the pool dra
 
   expect(ui.statuses.at(-1)).toEqual(["pwsh-jobs", "pwsh 1 running"]);
 
-  await getJobManager().getJob(jobId)?.settled;
+  await getJobsRuntime().getJob(jobId)?.settled;
   expect(ui.statuses.at(-1)).toEqual(["pwsh-jobs", undefined]);
 });
 
 test("registers /pwsh and lists running jobs with their intent", async () => {
   const { startJob, commands, ctx, ui } = makeTool();
-  getJobManager().disposeAll();
+  getJobsRuntime().disposeAll();
 
   const { jobId } = await startJob("call_job_list", {
     command: "Start-Sleep -Milliseconds 400",
@@ -1013,12 +1059,12 @@ test("registers /pwsh and lists running jobs with their intent", async () => {
   expect(report).toContain(jobId);
   expect(report).toContain("Sleeping briefly");
 
-  await getJobManager().getJob(jobId)?.settled;
+  await getJobsRuntime().getJob(jobId)?.settled;
 });
 
 test("labels a listed job from the intent recorded on tool_execution_start", async () => {
   const { tool, fireStart, commands, ctx, ui } = makeTool();
-  getJobManager().disposeAll();
+  getJobsRuntime().disposeAll();
 
   // `i` is stripped from the parameters before `execute` runs under intent
   // tracing, so the label can only come from what the start event recorded —
@@ -1038,7 +1084,7 @@ test("labels a listed job from the intent recorded on tool_execution_start", asy
     args: { ...executeArgs },
     intent: "Sleeping late",
   });
-  await getJobManager().getJob(jobId)?.settled;
+  await getJobsRuntime().getJob(jobId)?.settled;
 
   await commands.get("pwsh")!.handler("", ctx);
   const report = ui.notices.at(-1) ?? "";
@@ -1048,7 +1094,7 @@ test("labels a listed job from the intent recorded on tool_execution_start", asy
 
 test("a subagent context cannot hijack the footer slot from the interactive session", async () => {
   const { startJob, fireStart, ui } = makeTool();
-  getJobManager().disposeAll();
+  getJobsRuntime().disposeAll();
 
   const { jobId } = await startJob("call_parent", {
     command: "Start-Sleep -Milliseconds 300",
@@ -1070,7 +1116,7 @@ test("a subagent context cannot hijack the footer slot from the interactive sess
     noUiCtx,
   );
 
-  await getJobManager().getJob(jobId)?.settled;
+  await getJobsRuntime().getJob(jobId)?.settled;
   expect(ui.statuses.at(-1)).toEqual(["pwsh-jobs", undefined]);
 });
 
@@ -1082,7 +1128,6 @@ test("job labels strip terminal control sequences before they reach the UI", () 
     id: "pwsh_x",
     command: "Get-ChildItem \x1b]52;c;payload\x07",
     intent: undefined,
-    resolveIntent: undefined,
   } as unknown as PwshJob;
 
   const label = jobLabel(job);
@@ -1099,4 +1144,326 @@ test("job labels strip control sequences from a declared intent too", () => {
   } as unknown as PwshJob;
 
   expect(jobLabel(job)).toBe("Dothing");
+});
+
+test("jobsReport shows the live pid, output progress, and last-output age", () => {
+  const now = 1_000_000;
+  const running = {
+    id: "pwsh_run",
+    command: "python pull.py",
+    status: "running",
+    startTime: now - 12_400,
+    timeoutSec: 0,
+    output: "",
+    outputChars: 1234,
+    lastOutputAt: now - 2_000,
+  } as unknown as PwshJob;
+  const settled = {
+    id: "pwsh_done",
+    command: "Write-Output hi",
+    status: "completed",
+    startTime: now - 9_000,
+    endTime: now - 2_500,
+    exitCode: 0,
+    timeoutSec: 120,
+    output: "hi",
+    outputChars: 2,
+  } as unknown as PwshJob;
+
+  const report = jobsReport([running, settled], now, (job) =>
+    job.id === "pwsh_run" ? [4242] : [],
+  );
+  expect(report).toContain("1 running · 1 settled retained");
+  expect(report).toContain(
+    "pwsh_run running 12.4s · pid 4242 · out 1.2k chars · last 2.0s ago — python pull.py",
+  );
+  // A settled job has no live process, so no pid segment.
+  expect(report).toContain(
+    "pwsh_done completed 6.5s · out 2 chars — Write-Output hi",
+  );
+});
+
+test("streamed output tracks total characters and the last output time", () => {
+  const job = { output: "", status: "running" } as PwshJob;
+  const before = Date.now();
+
+  appendPwshJobOutput(job, "hello");
+  appendPwshJobOutput(job, " world");
+
+  expect(job.output).toBe("hello world");
+  expect(job.outputChars).toBe(11);
+  expect(job.lastOutputAt).toBeGreaterThanOrEqual(before);
+});
+
+test("the private manager enforces the host's running-job cap", () => {
+  // A session whose run never settles keeps each job "running" without
+  // spawning a process, so the cap is observable without real workers.
+  const pool = {
+    getOrCreate: () => ({
+      pid: 1,
+      dead: false,
+      run: () => new Promise(() => {}),
+    }),
+    dispose: () => {},
+    pidFor: () => [1],
+  } as unknown as PwshSessionPool;
+  const manager = new PwshJobManager(pool);
+
+  for (let i = 0; i < MAX_RUNNING_JOBS; i += 1) {
+    manager.startJob({ command: `job ${i}`, cwd: process.cwd() });
+  }
+
+  expect(() =>
+    manager.startJob({ command: "one too many", cwd: process.cwd() }),
+  ).toThrow(`Background job limit reached (${MAX_RUNNING_JOBS})`);
+
+  // At the cap an auto-backgrounding call is refused too, so the foreground
+  // call keeps waiting instead of backgrounding without a record.
+  expect(
+    manager.adoptJob({
+      command: "adopt",
+      cwd: process.cwd(),
+      sessionKey: "foreground",
+      ephemeral: true,
+      startTime: Date.now(),
+      output: "",
+      timeoutSec: 0,
+      abortController: new AbortController(),
+      completion: new Promise<PwshRunResult>(() => {}),
+      onProgress: () => () => {},
+    }),
+  ).toBeUndefined();
+
+  manager.disposeAll();
+  expect(manager.listJobs()).toHaveLength(0);
+});
+
+test("action 'list' enumerates jobs without a jobId", async () => {
+  const { tool, startJob } = makeTool();
+  getJobsRuntime().disposeAll();
+
+  const empty = await tool.execute(
+    "call_list_empty",
+    { action: "list" },
+    undefined,
+    undefined,
+  );
+  expect(empty.content[0]?.text).toContain("No PowerShell background jobs");
+
+  const { jobId } = await startJob("call_list_job", {
+    command: "Start-Sleep -Seconds 10",
+    i: "Listing probe",
+  });
+
+  const listed = await tool.execute(
+    "call_list_jobs",
+    { action: "list" },
+    undefined,
+    undefined,
+  );
+  const text = listed.content[0]?.text ?? "";
+  expect(text).toContain(jobId);
+  expect(text).toContain("running");
+  // No output yet is reported as progress, not as an empty snapshot.
+  expect(text).toContain("out 0 chars");
+  expect(text).toContain("Listing probe");
+
+  // Inspecting one job still reports its cwd, so a caller can correlate it.
+  const status = await tool.execute(
+    "call_list_status",
+    { jobId },
+    undefined,
+    undefined,
+  );
+  expect(status.content[0]?.text).toContain("cwd:");
+  expect(status.content[0]?.text).toContain("Output: none yet");
+
+  await tool.execute(
+    "call_list_kill",
+    { jobId, action: "kill" },
+    undefined,
+    undefined,
+  );
+});
+
+test("an async start reads like bash's background notice", async () => {
+  const { startJob } = makeTool();
+
+  const { jobId, res } = await startJob("call_bash_notice", {
+    command: "Write-Output 'notice'",
+  });
+  const text = res.content[0]?.text ?? "";
+
+  // Same sentences bash's formatBackgroundNotice produces, so the two shells
+  // teach the model one background contract.
+  expect(text).toContain(`Backgrounded as job ${jobId}`);
+  expect(text).toContain(
+    "its output is injected into the conversation as a follow-up the moment it finishes",
+  );
+  expect(text).toContain(
+    "Do NOT poll for it (no `sleep`, `ps`, `pgrep`, `top`, `pidwait`, log tailing)",
+  );
+  expect(text).toContain("killed once it has run 300s in total");
+
+  await getJobsRuntime().getJob(jobId)?.settled;
+});
+
+/** A tool context exposing only the published host's read surface. */
+function hostSnapshotContext() {
+  const now = Date.now();
+  return {
+    getAsyncJobSnapshot: () => ({
+      running: [
+        {
+          id: "bg_7",
+          type: "bash",
+          status: "running",
+          label: "npm test",
+          startTime: now - 12_000,
+          ownerId: "main",
+        },
+      ],
+      recent: [
+        {
+          id: "bg_6",
+          type: "task",
+          status: "completed",
+          label: "scan",
+          startTime: now - 90_000,
+          endTime: now - 80_000,
+          ownerId: "main",
+        },
+      ],
+      delivery: {},
+    }),
+  };
+}
+
+test("a host job id reports its owner and the proc:// path instead of not-found", async () => {
+  const { tool } = makeTool();
+  const ctx = hostSnapshotContext() as never;
+
+  const status = await tool.execute(
+    "call_host_status",
+    { jobId: "bg_7" },
+    undefined,
+    undefined,
+    ctx,
+  );
+  expect(status.content[0]?.text).toContain("host background job (bash, running)");
+  expect(status.content[0]?.text).toContain("read proc://bg_7");
+  expect(status.isError).toBeFalsy();
+
+  const kill = await tool.execute(
+    "call_host_kill",
+    { jobId: "bg_7", action: "kill" },
+    undefined,
+    undefined,
+    ctx,
+  );
+  expect(kill.content[0]?.text).toContain(
+    'write { path: "proc://bg_7/kill" }',
+  );
+});
+
+test("action 'list' appends the host's own jobs from the snapshot API", async () => {
+  const { tool } = makeTool();
+  getJobsRuntime().disposeAll();
+
+  const res = await tool.execute(
+    "call_list_host_jobs",
+    { action: "list" },
+    undefined,
+    undefined,
+    hostSnapshotContext() as never,
+  );
+  const text = res.content[0]?.text ?? "";
+  expect(text).toContain("No PowerShell background jobs");
+  expect(text).toContain("Host jobs (read proc://<id>)");
+  expect(text).toContain("bg_7 running");
+  expect(text).toContain("bg_6 completed");
+});
+
+test("async jobs run on a named instance and leave it alive", async () => {
+  const { tool } = makeTool();
+  const instance = `async-inst-${Date.now()}`;
+  const started = await tool.execute(
+    "call_async_instance",
+    {
+      command: "Start-Sleep -Milliseconds 100; 'ok'",
+      async: true,
+      instance,
+      cwd: process.cwd(),
+    },
+    undefined,
+    undefined,
+  );
+  const jobId = started.details.jobId ?? "";
+  expect(jobId).not.toBe("");
+  expect(started.content[0]?.text).toContain(`on instance '${instance}'`);
+
+  const waited = await tool.execute(
+    "call_async_instance_wait",
+    { jobId, action: "wait", timeout: 20 },
+    undefined,
+    undefined,
+  );
+  expect(waited.details.state).toBe("completed");
+  expect(waited.details.instance).toBe(instance);
+
+  const info = await tool.execute(
+    "call_async_instance_info",
+    { action: "info", instance },
+    undefined,
+    undefined,
+  );
+  expect(info.content[0]?.text).toContain(`Instance '${instance}'`);
+  expect(info.content[0]?.text).toContain("idle");
+
+  const killed = await tool.execute(
+    "call_async_instance_kill",
+    { action: "kill", instance },
+    undefined,
+    undefined,
+  );
+  expect(killed.content[0]?.text).toContain(`Killed instance '${instance}'`);
+
+  const list = await tool.execute(
+    "call_async_instance_list",
+    { action: "instances" },
+    undefined,
+    undefined,
+  );
+  expect(list.content[0]?.text).not.toContain(instance);
+});
+
+test("/pwsh lists, restarts, and kills a named instance", async () => {
+  const { tool, commands, ctx, ui } = makeTool();
+  const instance = `slash-inst-${Date.now()}`;
+  await tool.execute(
+    "call_slash_instance",
+    { command: "'primed'", instance, cwd: process.cwd() },
+    undefined,
+    undefined,
+  );
+
+  const handler = commands.get("pwsh")?.handler;
+  expect(handler).toBeDefined();
+  const run = async (args: string) => {
+    await handler!(args, ctx);
+    return ui.notices.at(-1) ?? "";
+  };
+
+  expect(await run("instances")).toContain(instance);
+  expect(await run(`info ${instance}`)).toContain("idle");
+  expect(await run(`restart ${instance}`)).toContain(
+    `Restarted instance '${instance}'`,
+  );
+  expect(await run(`kill ${instance}`)).toContain(
+    `Killed instance '${instance}'`,
+  );
+  expect(await run(`info ${instance}`)).toContain("does not exist");
+
+  // The default view shows the instance roster next to the job list.
+  expect(await run("")).toContain("No named pwsh instances");
 });
